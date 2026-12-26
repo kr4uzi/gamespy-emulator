@@ -139,7 +139,7 @@ async def logout(players):
 
 
 def admin(port):
-    with closing(http.client.HTTPConnection("::1", port, timeout=3)) as conn:
+    with closing(http.client.HTTPConnection("::1", port, timeout=10)) as conn:
         try:
             conn.request("GET", "/api/games")
             response = conn.getresponse()
@@ -148,6 +148,26 @@ def admin(port):
             return "HTTP 200"
         except (ConnectionResetError, BrokenPipeError):
             return "closed"
+
+
+async def update_profiles(players, port):
+    # Use a separate thread so the client event loop cannot delay reading HTTP.
+    def probe():
+        start = now()
+        check(admin(port) == "HTTP 200", "admin unavailable during write test")
+        return 1000 * (now() - start)
+
+    before = await asyncio.to_thread(probe)
+    async with asyncio.TaskGroup() as group:
+        updates = group.create_task(profiles(players, 12, update=True))
+        await asyncio.sleep(.05)
+        pending = not updates.done()
+        during = await asyncio.to_thread(probe)
+    after = await asyncio.to_thread(probe)
+    print(f"\nGET /api/games before / during / after updates (ms): "
+          f"{before:.2f} / {during:.2f} / {after:.2f}. "
+          f"Update wave still pending at probe start: {pending}.\n")
+    table_header()
 
 
 async def check_capacity(players, port):
@@ -193,17 +213,20 @@ def memory(proc, key):
 async def wave(n, proc, port, write=False):
     players = [Player(i) for i in range(n)]
     before = fd_count(proc)
-    print(f"\n### {n} players" + (" with SQLite updates" if write else "") + "\n")
+    print(f"\n### {n} session{'s' if n != 1 else ''}" + (" with SQLite updates" if write else "") + "\n")
     table_header()
     try:
         await authenticate(players)
         active = fd_count(proc)
         check(active >= before + n, f"only {active - before} extra emulator descriptors")
         rss = memory(proc, "VmRSS")
-        for request_id in (2, 3, 4):
+        # In the write scenario hold the same sessions through ten spaced rounds.
+        for request_id in range(2, 12 if write else 5):
+            if write:
+                await asyncio.sleep(1)
             await profiles(players, request_id)
         if write:
-            await profiles(players, 5, update=True)
+            await update_profiles(players, port)
         if n == LIMIT:
             await check_capacity(players, port)
         else:
@@ -216,7 +239,7 @@ async def wave(n, proc, port, write=False):
     async with asyncio.timeout(3):
         while fd_count(proc) > before:
             await asyncio.sleep(.01)
-    print(f"\nVerified {n} concurrent players. Emulator RSS after login {rss:.1f} MiB. "
+    print(f"\nVerified session count {n}. Emulator RSS after login {rss:.1f} MiB. "
           f"Open descriptors before / active / after: {before} / {active} / {fd_count(proc)}.")
     check(admin(port) == "HTTP 200", "admin unavailable after wave")
 

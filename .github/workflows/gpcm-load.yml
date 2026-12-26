@@ -32,5 +32,8 @@ jobs:
 
       - name: Exercise concurrent GameSpy logins
         run: |
-          set -o pipefail
-          python3 -u tests/gpcm_load_test.py "$RUNNER_TEMP/gamespy/emulator" | tee -a "$GITHUB_STEP_SUMMARY"
+          set -eo pipefail
+          for trial in 1 2 3; do
+            echo "## Trial $trial" | tee -a "$GITHUB_STEP_SUMMARY"
+            python3 -u tests/gpcm_load_test.py "$RUNNER_TEMP/gamespy/emulator" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
