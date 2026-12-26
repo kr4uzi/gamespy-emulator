@@ -72,7 +72,7 @@ jobs:
             for backend in "${backends[@]}"; do
               echo "## Trial $trial · $backend · v.2.2.0" | tee -a "$GITHUB_STEP_SUMMARY"
               options=()
-              if [[ $backend == MySQL ]]; then options=(--mysql); fi
+              if [[ $backend == MySQL ]]; then options=(--mysql --repeat-writes); fi
               GPCM_MYSQL_DB="gpcmbench$trial" python3 -u tests/gpcm_load_test.py \
                 "$RUNNER_TEMP/gamespy/emulator" "${options[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
             done

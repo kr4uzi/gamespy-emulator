@@ -69,9 +69,9 @@ class Player:
               and data["proof"] == self.proof(self.server, self.client), f"login mismatch for {self.nick}")
         self.ticket, self.key = data["lt"], data["sesskey"]
 
-    def profile(self, request_id, update=False):
-        first = (packet("updatepro", "", "sesskey", self.key, "countrycode", "ch")
-                 if update else packet("ka", ""))
+    def profile(self, request_id, country=None):
+        first = (packet("updatepro", "", "sesskey", self.key, "countrycode", country)
+                 if country else packet("ka", ""))
         return first + packet("getprofile", "", "sesskey", self.key,
                               "profileid", self.pid, "id", request_id)
 
@@ -123,14 +123,14 @@ async def authenticate(players):
     check(len({p.ticket for p in players}) == len(players), "duplicate login ticket")
 
 
-async def profiles(players, request_id, update=False):
-    label = "Update + profile" if update else f"Keepalive + profile {request_id}"
-    replies = await burst(players, label, lambda p: p.profile(request_id, update))
+async def profiles(players, request_id, country=None):
+    label = "Update + profile" if country else f"Keepalive + profile {request_id}"
+    replies = await burst(players, label, lambda p: p.profile(request_id, country))
     for p, reply in zip(players, replies):
         data = parse(reply, "pi")
         check(data["profileid"] == data["userid"] == p.pid and data["id"] == str(request_id)
               and data["nick"] == data["uniquenick"] == p.nick and data["email"] == p.email
-              and data["sig"] == p.ticket and (not update or data["countrycode"] == "CH"),
+              and data["sig"] == p.ticket and (not country or data["countrycode"] == country.upper()),
               f"profile mismatch for {p.nick}")
 
 
@@ -154,7 +154,7 @@ def admin(port):
             return "closed"
 
 
-async def update_profiles(players, port):
+async def update_profiles(players, port, country="ch"):
     # Use a separate thread so the client event loop cannot delay reading HTTP.
     def probe():
         start = now()
@@ -170,7 +170,8 @@ async def update_profiles(players, port):
             other.server = parse(greeting, "lc")["challenge"]
             before = await asyncio.to_thread(probe)
             async with asyncio.TaskGroup() as group:
-                updates = group.create_task(profiles(players, 12, update=True))
+                started = now()
+                updates = group.create_task(profiles(players, 12, country))
                 await asyncio.sleep(.05)
                 pending = not updates.done()
                 http = group.create_task(asyncio.to_thread(probe))
@@ -187,7 +188,8 @@ async def update_profiles(players, port):
     print(f"\nGET /api/games before / during / after updates (ms): "
           f"{before:.2f} / {during:.2f} / {after:.2f}. "
           f"Separate login (ms): {1000 * (end - start):.2f}. "
-          f"Update wave still pending at probe start: {pending}.\n")
+          f"Update wave still pending at probe start: {pending}. "
+          f"Login sent {1000 * (start - started):.2f} ms after scheduling updates.\n")
     table_header()
 
 
@@ -313,7 +315,7 @@ def seed(path, database):
                              ((p.pid, p.nick, p.password, p.email) for p in players))
 
 
-def verify_players(path, database):
+def verify_players(path, database, updated_country="CH"):
     query = "SELECT id,name,password,email,country,rank_id FROM player ORDER BY id"
     if database:
         check(not path.exists(), "unexpected SQLite fallback")
@@ -325,11 +327,29 @@ def verify_players(path, database):
     check(len(rows) == LIMIT + 1, "unexpected player count")
     for i, row in enumerate(rows):
         p = Player(i)
-        country = "CH" if i < 1024 else "xx"
+        country = updated_country if i < 1024 else "xx"
         check(row == [p.pid, p.nick, p.password, p.email, country, "0"], f"bad stored row {i}")
 
 
-async def exercise(server, work, port, database):
+async def repeat_writes(port, path, database):
+    print("\n### Additional login probes during ten bursts of 1024 updates\n")
+    players = [Player(i) for i in range(1024)]
+    table_header()
+    try:
+        await authenticate(players)
+        # Alternate values so every round changes every row. Verify outside the timing window.
+        for country in ("de", "ch") * 5:
+            await update_profiles(players, port, country)
+            verify_players(path, database, country.upper())
+        await logout(players)
+    finally:
+        for player in players:
+            if player.writer:
+                player.writer.close()
+    print("\nVerified all 4097 rows after each additional burst.\n")
+
+
+async def exercise(server, work, port, database, repeat):
     proc = Path(f"/proc/{server.pid}")
     async with asyncio.timeout(10):
         while True:
@@ -355,12 +375,15 @@ async def exercise(server, work, port, database):
     verify_players(db, database)
     print(f"\nVerified 1024 persisted changes and all {LIMIT + 1} player rows. "
           f"Peak emulator RSS {memory(proc, 'VmHWM'):.1f} MiB.")
+    if repeat:
+        await repeat_writes(port, db, database)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("emulator", type=Path)
     parser.add_argument("--mysql", action="store_true", help="use a fresh local CI fixture")
+    parser.add_argument("--repeat-writes", action="store_true", help="probe ten additional write bursts")
     args = parser.parse_args()
     executable = args.emulator.resolve(strict=True)
     database = None
@@ -385,7 +408,7 @@ def main():
             server = subprocess.Popen([executable, f"-admin-port={port}", *options], cwd=work,
                                       stdout=output, stderr=subprocess.STDOUT)
         try:
-            asyncio.run(exercise(server, work, port, database))
+            asyncio.run(exercise(server, work, port, database, args.repeat_writes))
             check(server.poll() is None, "server exited during load")
             server.terminate()
             check(server.wait(timeout=10) == 0, "unclean shutdown")
