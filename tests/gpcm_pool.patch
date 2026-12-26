@@ -25,16 +25,38 @@ index 0bf8fe5..afa9d94 100644
  	}
  
 diff --git a/emulator/playerdb.mysql.cpp b/emulator/playerdb.mysql.cpp
-index 117007a..cb62697 100644
+index 117007a..3595d38 100644
 --- a/emulator/playerdb.mysql.cpp
 +++ b/emulator/playerdb.mysql.cpp
-@@ -1,4 +1,5 @@
+@@ -1,11 +1,17 @@
  #include "playerdb.mysql.h"
 +#include <cstdio>
++#include <algorithm>
  #include <print>
  using namespace gamespy;
  
-@@ -36,9 +37,18 @@ task<bool> PlayerDBMySQL::HasPlayer(const std::string_view& name)
+ PlayerDBMySQL::PlayerDBMySQL(boost::asio::io_context& context, decltype(m_Params) params)
+-	: m_Pool{ context, mysql_pool_params(params) }, m_Params{ std::move(params) }
++	: m_Pool{ context, mysql_pool_params(params) }, m_Params{ std::move(params) },
++	  m_WriteLimit(std::getenv("GPCM_WRITE_LIMIT") ? std::stoul(std::getenv("GPCM_WRITE_LIMIT")) : 0),
++	  m_Permits(context, m_WriteLimit)
+ {
+-
++	for (std::size_t i = 0; i < m_WriteLimit; ++i)
++		if (!m_Permits.try_send(boost::system::error_code{}, 1))
++			throw std::runtime_error("Unable to seed write permits");
+ }
+ 
+ PlayerDBMySQL::~PlayerDBMySQL()
+@@ -22,6 +28,7 @@ task<void> PlayerDBMySQL::Connect()
+ 
+ task<void> PlayerDBMySQL::Disconnect()
+ {
++	std::println(stderr, "GPCM_WRITES {} {} {} {}", m_WriteLimit, m_Peak, m_Active, m_Completed);
+ 	m_Pool.cancel();
+ 	co_return;
+ }
+@@ -36,9 +43,18 @@ task<bool> PlayerDBMySQL::HasPlayer(const std::string_view& name)
  
  task<std::optional<PlayerData>> PlayerDBMySQL::GetPlayerByName(const std::string_view& name)
  {
@@ -53,6 +75,127 @@ index 117007a..cb62697 100644
  	if (!result.rows().empty()) {
  		const auto& front = result.rows().front();
  		co_return PlayerData{
+@@ -94,7 +110,20 @@ task<void> PlayerDBMySQL::CreatePlayer(PlayerData& player)
+ 
+ task<void> PlayerDBMySQL::UpdatePlayer(const PlayerData& player)
+ {
++	// Wait before requesting a connection. A zero limit is the unrestricted control.
++	if (m_WriteLimit)
++		co_await m_Permits.async_receive(boost::asio::use_awaitable);
++	struct Permit {
++		PlayerDBMySQL& db;
++		~Permit() {
++			--db.m_Active;
++			if (db.m_WriteLimit && !db.m_Permits.try_send(boost::system::error_code{}, 1))
++				std::terminate();
++		}
++	} permit{ *this };
++	m_Peak = std::max(m_Peak, ++m_Active);
+ 	auto connection = co_await mysql_connection(m_Pool);
+ 	boost::mysql::results result;
+ 	co_await connection->async_execute(boost::mysql::with_params("UPDATE player SET password={}, email={}, country={} WHERE name={}", player.password, player.email, player.country, player.name), result, boost::asio::use_awaitable);
++	++m_Completed;
+ }
+diff --git a/emulator/playerdb.mysql.h b/emulator/playerdb.mysql.h
+index 944765c..358eb30 100644
+--- a/emulator/playerdb.mysql.h
++++ b/emulator/playerdb.mysql.h
+@@ -3,12 +3,15 @@
+ #define _GAMESPY_PLAYERDB_MYSQL_H_
+ #include "playerdb.h"
+ #include "mysql_pool.h"
++#include <boost/asio/experimental/channel.hpp>
+ 
+ namespace gamespy {
+ 	class PlayerDBMySQL : public PlayerDB
+ 	{
+ 		boost::mysql::connection_pool m_Pool;
+ 		boost::mysql::connect_params m_Params;
++		std::size_t m_WriteLimit, m_Active = 0, m_Peak = 0, m_Completed = 0;
++		boost::asio::experimental::channel<void(boost::system::error_code, int)> m_Permits;
+ 
+ 	public:
+ 		PlayerDBMySQL(boost::asio::io_context& context, decltype(m_Params) params);
+diff --git a/emulator/playerdb.sqlite.cpp b/emulator/playerdb.sqlite.cpp
+index f7c46c3..4557356 100644
+--- a/emulator/playerdb.sqlite.cpp
++++ b/emulator/playerdb.sqlite.cpp
+@@ -4,6 +4,10 @@
+ #include <stdexcept>
+ #include <fstream>
+ #include <tuple>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <iostream>
+ using namespace gamespy;
+ 
+ PlayerDBSQLite::PlayerDBSQLite(const std::filesystem::path& dbFile)
+@@ -47,6 +51,31 @@ PlayerDBSQLite::~PlayerDBSQLite()
+ 
+ task<void> PlayerDBSQLite::Connect()
+ {
++	// The test sends deterministic fixture values on stdin, never a player DB file.
++	if (std::getenv("GPCM_MEMORY_FIXTURE")) {
++		m_DB.exec("PRAGMA temp_store=MEMORY");
++		{
++			auto info = sqlite::stmt{ m_DB, "PRAGMA database_list" };
++			std::tuple<int, std::string, std::string> db;
++			if (!info.query(db) || std::get<1>(db) != "main" || !std::get<2>(db).empty())
++				throw std::runtime_error("Player database is file backed");
++			auto mode = sqlite::stmt{ m_DB, "PRAGMA journal_mode" };
++			std::tuple<std::string> journal;
++			if (!mode.query(journal) || std::get<0>(journal) != "memory")
++				throw std::runtime_error("Expected an in-memory SQLite journal");
++		}
++		auto insert = sqlite::stmt{ m_DB, "INSERT INTO player(id,name,password,email,rank_id) VALUES (?,?,?,?,0)" };
++		std::int64_t id;
++		std::string nick, password, email;
++		m_DB.exec("BEGIN");
++		while (std::cin >> id >> nick >> password >> email) {
++			insert.bind(id, nick, password, email);
++			insert.insert();
++			insert.reset();
++		}
++		m_DB.exec("COMMIT");
++		std::println(stderr, "GPCM_MEMORY main=anonymous journal=memory");
++	}
+ 	co_return;
+ }
+ 
+@@ -65,11 +94,32 @@ task<bool> PlayerDBSQLite::HasPlayer(const std::string_view& name)
+ 
+ task<std::optional<PlayerData>> PlayerDBSQLite::GetPlayerByName(const std::string_view& name)
+ {
++	// An untimed audit login after each burst checks the same private connection.
++	if (name == "audit" && std::getenv("GPCM_MEMORY_FIXTURE")) {
++		auto rows = sqlite::stmt{ m_DB, "SELECT id,country FROM player ORDER BY id" };
++		std::tuple<std::int64_t, std::string_view> row;
++		std::string first, rest;
++		int i = 0;
++		while (rows.query(row)) {
++			const auto [id, country] = row;
++			if (i == 0) first = country;
++			if (i == 1024) rest = country;
++			if (id != 2900001 + i || country != (i < 1024 ? first : i < 10000 ? rest : "xx"))
++				throw std::runtime_error("Unexpected player state in memory");
++			++i;
++		}
++		std::println(stderr, "GPCM_AUDIT {} {} {}", i, first, rest);
++	}
+ 	if (name.length() > std::numeric_limits<int>::max())
+ 		throw std::overflow_error{ "name too long" };
+ 
++	const auto start = std::chrono::steady_clock::now();
+ 	auto stmt = sqlite::stmt{ m_DB, "SELECT id, email, password, country FROM player WHERE name=?", name };
+ 	if (std::tuple<std::uint64_t, std::string_view, std::string_view, std::string_view> data; stmt.query(data)) {
++		if (name.starts_with("probe")) {
++			using micros = std::chrono::duration<double, std::micro>;
++			std::println(stderr, "GPCM_PROBE {} 0 {:.1f}", name, micros(std::chrono::steady_clock::now() - start).count());
++		}
+ 		co_return PlayerData{
+ 			std::get<0>(data),
+ 			name,
 diff --git a/emulator/sessions.h b/emulator/sessions.h
 index dd2ab2b..364f253 100644
 --- a/emulator/sessions.h
