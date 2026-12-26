@@ -29,3 +29,8 @@ jobs:
 
       - name: Run existing integration checks
         run: python3 tests/integration_test.py "$RUNNER_TEMP/gamespy/emulator"
+
+      - name: Exercise concurrent GameSpy logins
+        run: |
+          set -o pipefail
+          python3 -u tests/gpcm_load_test.py "$RUNNER_TEMP/gamespy/emulator" | tee -a "$GITHUB_STEP_SUMMARY"
