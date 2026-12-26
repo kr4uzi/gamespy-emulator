@@ -1,0 +1,68 @@
+diff --git a/emulator/mysql_pool.h b/emulator/mysql_pool.h
+index 0bf8fe5..afa9d94 100644
+--- a/emulator/mysql_pool.h
++++ b/emulator/mysql_pool.h
+@@ -3,6 +3,7 @@
+ #include "task.h"
+ #include <boost/mysql.hpp>
+ #include <chrono>
++#include <cstdlib>
+ #include <cstdint>
+ #include <string_view>
+ #include <stdexcept>
+@@ -19,6 +20,13 @@ namespace gamespy
+ 		pool.ssl = params.ssl;
+ 		pool.multi_queries = params.multi_queries;
+ 		pool.max_size = 8;
++		if (const auto* value = std::getenv("GPCM_TEST_POOL")) {
++			const std::string_view size(value);
++			if (size == "16") pool.max_size = 16;
++			else if (size == "32") pool.max_size = 32;
++			else if (size == "64") pool.max_size = 64;
++			else if (size != "8") throw std::invalid_argument("Invalid test pool size");
++		}
+ 		return pool;
+ 	}
+ 
+diff --git a/emulator/playerdb.mysql.cpp b/emulator/playerdb.mysql.cpp
+index 117007a..cb62697 100644
+--- a/emulator/playerdb.mysql.cpp
++++ b/emulator/playerdb.mysql.cpp
+@@ -1,4 +1,5 @@
+ #include "playerdb.mysql.h"
++#include <cstdio>
+ #include <print>
+ using namespace gamespy;
+ 
+@@ -36,9 +37,18 @@ task<bool> PlayerDBMySQL::HasPlayer(const std::string_view& name)
+ 
+ task<std::optional<PlayerData>> PlayerDBMySQL::GetPlayerByName(const std::string_view& name)
+ {
++	using clock = std::chrono::steady_clock;
++	const auto started = clock::now();
+ 	auto connection = co_await mysql_connection(m_Pool);
++	const auto acquired = clock::now();
+ 	boost::mysql::results result;
+ 	co_await connection->async_execute(boost::mysql::with_params("SELECT id, email, password, country FROM player WHERE name={}", name), result, boost::asio::use_awaitable);
++	if (name.starts_with("probe")) {
++		const auto finished = clock::now();
++		using micros = std::chrono::duration<double, std::micro>;
++		std::println(stderr, "GPCM_PROBE {} {:.1f} {:.1f}", name,
++			micros(acquired - started).count(), micros(finished - acquired).count());
++	}
+ 	if (!result.rows().empty()) {
+ 		const auto& front = result.rows().front();
+ 		co_return PlayerData{
+diff --git a/emulator/sessions.h b/emulator/sessions.h
+index dd2ab2b..364f253 100644
+--- a/emulator/sessions.h
++++ b/emulator/sessions.h
+@@ -28,7 +28,7 @@ namespace gamespy {
+ 		}
+ 
+ 	public:
+-		explicit Sessions(boost::asio::any_io_executor executor, std::size_t limit = 4096)
++		explicit Sessions(boost::asio::any_io_executor executor, std::size_t limit = 12288)
+ 			: m_State(std::make_shared<State>(executor, limit)) {}
+ 
+ 		void Spawn(task<void> session)

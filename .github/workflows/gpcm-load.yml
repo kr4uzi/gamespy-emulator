@@ -3,6 +3,9 @@ name: GameSpy loopback load test
 on:
   push:
     branches: [test/gpcm-concurrency]
+    paths-ignore:
+      - .github/workflows/gpcm-pool.yml
+      - tests/gpcm_pool*
 
 permissions:
   contents: read

@@ -1,0 +1,64 @@
+name: GameSpy MySQL pool comparison
+
+on:
+  push:
+    branches: [test/gpcm-concurrency]
+    paths:
+      - .github/workflows/gpcm-pool.yml
+      - tests/gpcm_pool*
+
+permissions:
+  contents: read
+
+jobs:
+  pool:
+    name: Linux x64 · MySQL pool sizes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      VCPKG_MAX_CONCURRENCY: 4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The patch applies to this job's checkout only. Never publish this as a release.
+      - name: Enable test limits and connection timing
+        run: git apply tests/gpcm_pool.patch
+
+      - name: Restore the instrumented emulator
+        id: binary
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: build/linux-x64/emulator
+          key: gpcm-test-linux-gcc15-v1-${{ hashFiles('emulator/**', 'CMake*.txt', 'CMakePresets.json', 'vcpkg*.json', 'tests/gpcm_pool.patch') }}
+
+      - name: Prepare GCC 15 and vcpkg
+        if: steps.binary.outputs.cache-hit != 'true'
+        run: |
+          sudo add-apt-repository --yes ppa:ubuntu-toolchain-r/test
+          sudo apt-get update
+          sudo apt-get install --yes g++-15
+          echo "VCPKG_ROOT=$VCPKG_INSTALLATION_ROOT" >> "$GITHUB_ENV"
+          echo "CC=gcc-15" >> "$GITHUB_ENV"
+          echo "CXX=g++-15" >> "$GITHUB_ENV"
+
+      - name: Configure dependencies
+        if: steps.binary.outputs.cache-hit != 'true'
+        run: cmake --preset linux-x64 -DBUILD_TESTING=OFF
+
+      - name: Compile the test executable
+        if: steps.binary.outputs.cache-hit != 'true'
+        run: cmake --build --preset linux-x64 --target emulator --parallel 3
+
+      - name: Check the instrumented build
+        run: |
+          sha256sum build/linux-x64/emulator
+          python3 tests/integration_test.py "$GITHUB_WORKSPACE/build/linux-x64/emulator"
+
+      - name: Cache the test executable
+        if: steps.binary.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: build/linux-x64/emulator
+          key: ${{ steps.binary.outputs.cache-primary-key }}
