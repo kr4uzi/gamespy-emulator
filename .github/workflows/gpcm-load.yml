@@ -1,0 +1,31 @@
+name: GameSpy loopback load test
+
+on:
+  push:
+    branches: [test/gpcm-concurrency]
+
+permissions:
+  contents: read
+
+jobs:
+  gpcm:
+    name: Linux x64 · v.2.2.0 · SQLite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify and unpack the release
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=gamespy-emulator-linux-x64.tar.gz
+          curl --fail --location --retry 2 --max-time 45 -o "$archive" \
+            "https://github.com/kr4uzi/gamespy-emulator/releases/download/v.2.2.0/$archive"
+          echo "398ee4e279c8f13be9b2a3706da2c00a834359dd55ba18b8e02f031ac29d844a  $archive" | sha256sum --check
+          mkdir gamespy
+          tar -xzf "$archive" -C gamespy
+
+      - name: Run existing integration checks
+        run: python3 tests/integration_test.py "$RUNNER_TEMP/gamespy/emulator"
