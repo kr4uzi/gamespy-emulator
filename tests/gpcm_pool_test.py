@@ -20,17 +20,38 @@ from gpcm_load_test import (END, LOGIN, Player, admin, authenticate, check, logo
 PLAYERS = 10_000
 SMALL = 1024
 ROUNDS = 8
-# Each pool gets each position once across the two runners. Each runner tests all four.
-ORDERS = {
-    "A": [(8, 16, 64, 32), (32, 64, 16, 8)],
-    "B": [(16, 32, 8, 64), (64, 8, 32, 16)],
-}
+# Each runner tries every configuration. Reverse the order of control vs
+# capped runs on alternate machines and rotate the position of each pool.
+ORDERS = {"A": (8, 16, 64, 32), "B": (16, 32, 8, 64),
+          "C": (32, 64, 16, 8), "D": (64, 8, 32, 16)}
+LIMITS = {8: (0, 6), 16: (0, 12), 32: (0, 28, 24), 64: (0, 56)}
 
 
 def probe_account(i):
     p = Player(PLAYERS + i)
     p.nick = f"probe{i:03d}"
     return p
+
+
+def audit_account():
+    p = Player(PLAYERS + 4 * ROUNDS + 2)
+    p.nick = "audit"
+    return p
+
+
+async def audit_memory():
+    # This untimed account triggers a direct SELECT on the emulator's private DB.
+    p = audit_account()
+    try:
+        async with asyncio.timeout(10):
+            _, _, hello = await p.exchange(None, False)
+            p.server = parse(hello, "lc")["challenge"]
+            p.accept_login((await p.exchange(p.login(), False))[2])
+            check(not (await p.exchange(p.logout(), True))[2], "audit logout failed")
+    finally:
+        if p.writer:
+            p.writer.close()
+            await p.writer.wait_closed()
 
 
 async def probe_login(channel, index):
@@ -88,18 +109,24 @@ def prepare(channel, index):
 def collect(channel, index, phase, count, number, first, last, done):
     check(channel.poll(45), "probe timed out")
     sent, end = channel.recv()
-    if count:
-        check(first <= sent < done, "login did not overlap the update burst")
+    # SQLite can finish a small burst before the scheduled +50 ms probe.
+    # Keep those observations and distinguish them from overlapping requests.
     return dict(probe=probe_account(index).nick, phase=phase, writers=count, burst=number,
                 launch=1000 * (last - first), offset=1000 * (sent - first),
                 duration=1000 * (done - first), login=1000 * (end - sent))
 
 
-def seed(database, players):
-    check(mysql_sql(database, "SELECT COUNT(*) FROM player") == ["0"], "nonempty fixture")
-    accounts = players + [probe_account(i) for i in range(3 * ROUNDS + 2)]
-    values = ",".join(f"({p.pid},'{p.nick}','{p.password}','{p.email}',0)" for p in accounts)
-    mysql_sql(database, "INSERT INTO player(id,name,password,email,rank_id) VALUES " + values)
+def seed(server, database, players):
+    if database:
+        check(mysql_sql(database, "SELECT COUNT(*) FROM player") == ["0"], "nonempty fixture")
+        accounts = players + [probe_account(i) for i in range(3 * ROUNDS + 2)]
+        values = ",".join(f"({p.pid},'{p.nick}','{p.password}','{p.email}',0)" for p in accounts)
+        mysql_sql(database, "INSERT INTO player(id,name,password,email,rank_id) VALUES " + values)
+    else:
+        accounts = players + [probe_account(i) for i in range(4 * ROUNDS + 2)] + [audit_account()]
+        with server.stdin as stream:
+            for p in accounts:
+                stream.write(f"{p.pid} {p.nick} {p.password} {p.email}\n".encode())
     return ["xx"] * len(accounts)
 
 
@@ -109,7 +136,7 @@ def verify(database, countries):
           "stored player rows differ from expected values")
 
 
-async def write_burst(players, number, country, clients, results):
+async def write_burst(players, number, country, clients, results, extra=False):
     count = len(players)
     early, late = clients
     index = len(results)
@@ -120,7 +147,7 @@ async def write_burst(players, number, country, clients, results):
 
     # Exactly one small write per connected client. Start reading after all are queued.
     first = now()
-    early.send(first + .050)
+    early.send(first + (.005 if extra else .050))
     for p, message in zip(players, messages):
         p.writer.write(message)
     last = now()
@@ -129,7 +156,8 @@ async def write_burst(players, number, country, clients, results):
     async with asyncio.timeout(60):
         replies = await asyncio.gather(*(p.reader.readuntil(END) for p in players))
     done = now()
-    results.append(collect(early, index, "start", count, number, first, last, done))
+    phase = "start5" if extra else "start"
+    results.append(collect(early, index, phase, count, number, first, last, done))
     if count == PLAYERS:
         results.append(collect(late, index + 1, "queued", count, number, first, last, done))
     for p, reply in zip(players, replies):
@@ -139,8 +167,10 @@ async def write_burst(players, number, country, clients, results):
               "incorrect updated profile")
 
 
-async def trial(server, work, port, database, size, clients, full_first):
+async def trial(server, work, port, database, size, clients, full_first, audits):
     proc = Path(f"/proc/{server.pid}")
+    players = [Player(i) for i in range(PLAYERS)]
+    countries = seed(server, database, players)
     async with asyncio.timeout(15):
         while True:
             check(server.poll() is None, "emulator failed to start")
@@ -152,8 +182,6 @@ async def trial(server, work, port, database, size, clients, full_first):
             await asyncio.sleep(.05)
     check(any(state == "0A" and local == LOGIN[1] for local, _, state in tcp_sockets(proc)),
           "login listener does not belong to the local emulator")
-    players = [Player(i) for i in range(PLAYERS)]
-    countries = seed(database, players)
     results = []
     table_header()
     try:
@@ -162,20 +190,29 @@ async def trial(server, work, port, database, size, clients, full_first):
         actual = pool_size(proc)
         print(f"Verified {len(players)} authenticated players and {actual} MySQL connections.")
         check(actual == size, "pool did not reach the configured size")
-        for count in ([PLAYERS, SMALL] if full_first else [SMALL, PLAYERS]):
+        blocks = [PLAYERS, SMALL] if full_first else [SMALL, PLAYERS]
+        if not database:
+            blocks.append(SMALL)  # An additional +5 ms probe while still sending.
+        for block, count in enumerate(blocks):
             index = len(results)
-            prepare(clients[0], index)
-            start = now()
-            clients[0].send(start)
-            results.append(collect(clients[0], index, "idle", 0, count, start, start, start))
+            if block < 2:
+                prepare(clients[0], index)
+                start = now()
+                clients[0].send(start)
+                results.append(collect(clients[0], index, "idle", 0, count, start, start, start))
             for number in range(1, ROUNDS + 1):
                 country = "ch" if number % 2 else "de"
                 check(country.upper() not in countries[:count], "no-op write")
-                await write_burst(players[:count], number, country, clients, results)
+                await write_burst(players[:count], number, country, clients, results, block == 2)
                 countries[:count] = [country.upper()] * count
-                verify(database, countries)
-            print(f"Verified {ROUNDS} bursts of {count} changes against all {len(countries)} rows.")
+                if database:
+                    verify(database, countries)
+                else:
+                    await audit_memory()
+                    audits.append(f"GPCM_AUDIT {len(countries)} {countries[0]} {countries[SMALL]}")
+            print(f"Completed {ROUNDS} bursts of {count} changes.")
         check(not (work / "players.sqlite3").exists(), "unexpected SQLite fallback")
+        check(not (work / ":memory:").exists(), "unexpected SQLite file")
         check(pool_size(proc) == size, "pool size changed during the test")
         await profiles(players, 20)
         await logout(players)
@@ -186,22 +223,30 @@ async def trial(server, work, port, database, size, clients, full_first):
     return results
 
 
-def run_trial(executable, database, size, clients, full_first):
+def run_trial(executable, database, size, limit, clients, full_first):
     with tempfile.TemporaryDirectory(prefix="gpcm-pool-") as tmp:
         work = Path(tmp)
         with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
             sock.bind(("::1", 0))
             port = sock.getsockname()[1]
-        command = [executable, f"-admin-port={port}", "-playerdb-host=127.0.0.1",
-                   "-playerdb-port=3306", "-playerdb-username=gpcmbench",
-                   "-playerdb-password=" + os.environ["GPCM_MYSQL_PASSWORD"],
-                   f"-playerdb-database={database}"]
+        command = [executable, f"-admin-port={port}"]
+        env = os.environ.copy()
+        if database:
+            command.extend(["-playerdb-host=127.0.0.1", "-playerdb-port=3306",
+                            "-playerdb-username=gpcmbench",
+                            "-playerdb-password=" + os.environ["GPCM_MYSQL_PASSWORD"],
+                            f"-playerdb-database={database}"])
+            env.update(GPCM_TEST_POOL=str(size), GPCM_WRITE_LIMIT=str(limit))
+        else:
+            command.append("-playerdb=:memory:")
+            env["GPCM_MEMORY_FIXTURE"] = "1"
+        audits = []
         out, err = work / "stdout", work / "stderr"
         with out.open("wb") as stdout, err.open("wb") as stderr:
-            server = subprocess.Popen(command, env={**os.environ, "GPCM_TEST_POOL": str(size)},
+            server = subprocess.Popen(command, env=env, stdin=None if database else subprocess.PIPE,
                                       cwd=work, stdout=stdout, stderr=stderr)
         try:
-            results = asyncio.run(trial(server, work, port, database, size, clients, full_first))
+            results = asyncio.run(trial(server, work, port, database, size, clients, full_first, audits))
             check(server.poll() is None, "unexpected exit")
             server.terminate()
             check(server.wait(timeout=10) == 0, "unclean emulator shutdown")
@@ -214,7 +259,19 @@ def run_trial(executable, database, size, clients, full_first):
             raise
 
         timings = {}
-        for line in err.read_text().splitlines():
+        diagnostics = err.read_text().splitlines()
+        if database:
+            stats, = [line for line in diagnostics if line.startswith("GPCM_WRITES ")]
+            actual, peak, active, completed = map(int, stats.split()[1:])
+            check(actual == limit and active == 0 and (not limit or peak == limit), stats)
+            check(completed == ROUNDS * (SMALL + PLAYERS), "missing writes")
+            print(stats)
+        else:
+            check("GPCM_MEMORY main=anonymous journal=memory" in diagnostics, "not in memory")
+            check([line for line in diagnostics if line.startswith("GPCM_AUDIT ")] == audits,
+                  "in-memory audit did not match expected player IDs and countries")
+            print(f"Verified private SQLite memory DB and {len(audits)} direct audits of all player rows.")
+        for line in diagnostics:
             if line.startswith("GPCM_PROBE "):
                 _, name, acquire_us, query_us = line.split()
                 check(name not in timings, "duplicate timing")
@@ -227,37 +284,51 @@ def run_trial(executable, database, size, clients, full_first):
 
 
 def summary(rows):
-    print("\nAll timings in ms. Each probe starts 50 ms after the first or last update send.\n")
-    print("| Pool | Writers | From | Samples | Login median | Login p95 | Acquire median | SELECT median | Burst median |")
-    print("|---:|---:|:---|---:|---:|---:|---:|---:|---:|")
-    for count, phase in [(SMALL, "start"), (PLAYERS, "start"), (PLAYERS, "queued")]:
-        for size in (8, 16, 32, 64):
-            group = [r for r in rows if (r["pool"], r["writers"], r["phase"]) == (size, count, phase)]
-            latencies = sorted(r["login"] for r in group)
-            p95 = latencies[math.ceil(.95 * len(group)) - 1]
-            medians = [statistics.median(r[k] for r in group) for k in ("wait", "query", "duration")]
-            print(f"| {size} | {count} | {phase} | {len(group)} | "
-                  f"{statistics.median(latencies):.2f} | {p95:.2f} | "
-                  + " | ".join(f"{x:.2f}" for x in medians) + " |")
+    print("\nAll timings in ms. Start and queued refer to 50 ms after first and last send.")
+    print("The SQLite start5 probe runs 5 ms after first send. Pending counts unfinished client bursts.\n")
+    print("| Pool | Write cap | Writers | From | Pending | Login median | Login p95 | Acquire median | SELECT median | Burst median |")
+    print("|---:|---:|---:|:---|---:|---:|---:|---:|---:|---:|")
+    keys = {(r["pool"], r["cap"], r["writers"], r["phase"]) for r in rows if r["writers"]}
+    for size, limit, count, phase in sorted(keys):
+        group = [r for r in rows if (r["pool"], r["cap"], r["writers"], r["phase"]) ==
+                 (size, limit, count, phase)]
+        latencies = sorted(r["login"] for r in group)
+        pending = sum(r["offset"] < r["duration"] for r in group)
+        p95 = latencies[math.ceil(.95 * len(group)) - 1]
+        medians = [statistics.median(r[k] for r in group) for k in ("wait", "query", "duration")]
+        print(f"| {size or 'RAM'} | {limit or '–'} | {count} | {phase} | {pending}/{len(group)} | "
+              f"{statistics.median(latencies):.2f} | {p95:.2f} | "
+              + " | ".join(f"{x:.2f}" for x in medians) + " |")
+
+
+def configurations(runner, backend):
+    if backend == "sqlite":
+        yield 0, 0, None
+    else:
+        for size in ORDERS[runner]:
+            caps = LIMITS[size]
+            for limit in (caps if runner in "AD" else reversed(caps)):
+                yield size, limit, f"gpcmbench{size}w{limit}"
 
 
 def main():
     executable = Path(sys.argv[1]).resolve(strict=True)
-    runner = sys.argv[2]
+    runner, backend = sys.argv[2:]
+    check(runner in ORDERS and backend in ("mysql", "sqlite"), "bad runner or backend")
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft < 20000:
         resource.setrlimit(resource.RLIMIT_NOFILE, (20000, hard))
     rows = []
     with independent_client() as early, independent_client() as late:
-        for trial_id, order in enumerate(ORDERS[runner], 1):
-            for size in order:
-                print(f"\n### Runner {runner} pass {trial_id}, pool {size}\n")
-                database = f"gpcmbench{trial_id}p{size}"
-                results = run_trial(executable, database, size, (early, late), trial_id == 2)
-                for row in results:
-                    row.update(runner=runner, trial=trial_id, pool=size)
-                    rows.append(row)
-                    print("POOL_DATA", json.dumps(row, separators=(",", ":")))
+        for size, limit, database in configurations(runner, backend):
+            print(f"\n### Runner {runner}, {backend}, pool {size}, write cap {limit}\n")
+            results = run_trial(executable, database, size, limit, (early, late), runner in "CD")
+            for row in results:
+                row.update(runner=runner, pool=size, cap=limit)
+                rows.append(row)
+                print("POOL_DATA", json.dumps(
+                    {k: round(v, 4) if isinstance(v, float) else v for k, v in row.items()},
+                    separators=(",", ":")))
     summary(rows)
 
 

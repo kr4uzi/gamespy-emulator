@@ -1,4 +1,4 @@
-name: GameSpy MySQL pool comparison
+name: GameSpy write limits and in-memory SQLite
 
 on:
   push:
@@ -12,15 +12,16 @@ permissions:
 
 jobs:
   pool:
-    name: Linux x64 · Test write permits and in-memory SQLite · ${{ matrix.runner_id }}
+    name: Linux x64 · MySQL and SQLite · ${{ matrix.runner_id }}
     strategy:
       fail-fast: false
       matrix:
-        runner_id: [build]
+        runner_id: [A, B, C, D]
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
       VCPKG_MAX_CONCURRENCY: 4
+      RUNNER_ID: ${{ matrix.runner_id }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -66,3 +67,55 @@ jobs:
         with:
           path: build/linux-x64/emulator
           key: ${{ steps.binary.outputs.cache-primary-key }}
+
+      - name: Test 10,000 players in private SQLite memory
+        run: |
+          set -euo pipefail
+          python3 -u tests/gpcm_pool_test.py "$GITHUB_WORKSPACE/build/linux-x64/emulator" "$RUNNER_ID" sqlite \
+            | tee "$RUNNER_TEMP/memory.log"
+          sed -n '/^All timings in ms/,$p' "$RUNNER_TEMP/memory.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare the runner's local MySQL service and BF2Stats schema
+        id: database
+        if: ${{ !cancelled() && steps.binary.outcome == 'success' }}
+        working-directory: ${{ runner.temp }}
+        env:
+          MYSQL_PWD: root
+        run: |
+          set -euo pipefail
+          sudo systemctl start mysql.service
+          mysql --protocol=socket -uroot -e "SELECT VERSION(), @@innodb_flush_log_at_trx_commit, @@log_bin, @@sync_binlog, @@max_connections;"
+          ref=cc876a91d05e76dfda871ddbb7d18c61d61a121d
+          curl -fsSL --retry 2 --max-time 45 -o schema.sql \
+            "https://raw.githubusercontent.com/kr4uzi/bf2stats/$ref/Web%20Files/ASP/system/sql/schema.sql"
+          echo "934eeb0e77ab367624cc70695a6a35832919137337203cb1bad3035b2897b718  schema.sql" | sha256sum --check
+
+          # Use just the player tables, their indexes and triggers in each new schema.
+          sed -n '/^CREATE TABLE `rank` (/,/^) ENGINE=/p
+                  /^CREATE TABLE `player` (/,/^) ENGINE=/p
+                  /^CREATE INDEX .* ON player(/p
+                  /^CREATE TABLE `player_rank_history` (/,/^) ENGINE=/p' schema.sql > fixture.sql
+          echo 'delimiter $$' >> fixture.sql
+          sed -n '/^CREATE TRIGGER `player_joined` /,/^delimiter ;/p' schema.sql >> fixture.sql
+          echo "INSERT INTO \`rank\` VALUES (0, 'Private');" >> fixture.sql
+
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "GPCM_MYSQL_PASSWORD=$password" >> "$GITHUB_ENV"
+          mysql --protocol=socket -uroot -e "CREATE USER 'gpcmbench'@'127.0.0.1' IDENTIFIED BY '$password';"
+          for db in gpcmbench{8w0,8w6,16w0,16w12,32w0,32w28,32w24,64w0,64w56}; do
+            mysql --protocol=socket -uroot -e "CREATE DATABASE $db;"
+            mysql --protocol=socket -uroot "$db" < fixture.sql
+            mysql --protocol=socket -uroot -e "GRANT SELECT, INSERT, UPDATE ON $db.player TO 'gpcmbench'@'127.0.0.1';"
+          done
+
+      - name: Compare five write limits with unrestricted controls at 10,000 players
+        if: ${{ !cancelled() && steps.database.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          nproc
+          ulimit -n
+          python3 -u tests/gpcm_pool_test.py "$GITHUB_WORKSPACE/build/linux-x64/emulator" "$RUNNER_ID" mysql \
+            | tee "$RUNNER_TEMP/timings.log"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          sed -n '/^All timings in ms/,$p' "$RUNNER_TEMP/timings.log" >> "$GITHUB_STEP_SUMMARY"
