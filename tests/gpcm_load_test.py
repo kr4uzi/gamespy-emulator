@@ -1,8 +1,9 @@
 """Python 3.11+, Linux. Run in an isolated runner: python3 tests/gpcm_load_test.py ./emulator
 
-Launch our own emulator with temporary SQLite data. No remote target, external
-services, game files or credentials. The standard GameSpy ports must be free.
+Default to temporary SQLite data. The CI workflow also provides an empty local
+BF2Stats database and a limited test user for --mysql. Keep GameSpy ports free.
 """
+import argparse
 import asyncio
 import hashlib
 import http.client
@@ -61,6 +62,13 @@ class Player:
         return packet("login", "", "uniquenick", self.nick, "challenge", self.client,
                       "response", self.proof(self.client, self.server), "id", 1)
 
+    def accept_login(self, reply):
+        data = parse(reply, "lc")
+        check(data["lc"] == "2" and data["uniquenick"] == self.nick
+              and data["profileid"] == data["userid"] == self.pid
+              and data["proof"] == self.proof(self.server, self.client), f"login mismatch for {self.nick}")
+        self.ticket, self.key = data["lt"], data["sesskey"]
+
     def profile(self, request_id, update=False):
         first = (packet("updatepro", "", "sesskey", self.key, "countrycode", "ch")
                  if update else packet("ka", ""))
@@ -111,11 +119,7 @@ async def authenticate(players):
 
     logins = await burst(players, "Login", Player.login)
     for p, reply in zip(players, logins):
-        data = parse(reply, "lc")
-        check(data["lc"] == "2" and data["uniquenick"] == p.nick
-              and data["profileid"] == data["userid"] == p.pid
-              and data["proof"] == p.proof(p.server, p.client), f"login mismatch for {p.nick}")
-        p.ticket, p.key = data["lt"], data["sesskey"]
+        p.accept_login(reply)
     check(len({p.ticket for p in players}) == len(players), "duplicate login ticket")
 
 
@@ -157,15 +161,32 @@ async def update_profiles(players, port):
         check(admin(port) == "HTTP 200", "admin unavailable during write test")
         return 1000 * (now() - start)
 
-    before = await asyncio.to_thread(probe)
-    async with asyncio.TaskGroup() as group:
-        updates = group.create_task(profiles(players, 12, update=True))
-        await asyncio.sleep(.05)
-        pending = not updates.done()
-        during = await asyncio.to_thread(probe)
+    # Compare a request that needs the player DB with one that only needs the event loop.
+    # Get the challenge up front so both probes can start together.
+    other = Player(LIMIT)
+    try:
+        async with asyncio.timeout(65):
+            _, _, greeting = await other.exchange(None, False)
+            other.server = parse(greeting, "lc")["challenge"]
+            before = await asyncio.to_thread(probe)
+            async with asyncio.TaskGroup() as group:
+                updates = group.create_task(profiles(players, 12, update=True))
+                await asyncio.sleep(.05)
+                pending = not updates.done()
+                http = group.create_task(asyncio.to_thread(probe))
+                start, end, reply = await other.exchange(other.login(), False)
+                other.accept_login(reply)
+            during = http.result()
+            _, _, result = await other.exchange(other.logout(), True)
+            check(not result, "expected EOF after probe logout")
+    finally:
+        if other.writer:
+            other.writer.close()
+            await other.writer.wait_closed()
     after = await asyncio.to_thread(probe)
     print(f"\nGET /api/games before / during / after updates (ms): "
           f"{before:.2f} / {during:.2f} / {after:.2f}. "
+          f"Separate login (ms): {1000 * (end - start):.2f}. "
           f"Update wave still pending at probe start: {pending}.\n")
     table_header()
 
@@ -205,20 +226,39 @@ def fd_count(proc):
     return len(os.listdir(proc / "fd"))
 
 
+def tcp_sockets(proc):
+    sockets = set()
+    for entry in (proc / "fd").iterdir():
+        with suppress(FileNotFoundError):
+            sockets.add(os.readlink(entry))
+    for line in (proc / "net/tcp").read_text().splitlines()[1:]:
+        row = line.split()
+        if f"socket:[{row[9]}]" in sockets:
+            yield int(row[1].split(":")[1], 16), int(row[2].split(":")[1], 16), row[3]
+
+
+def pool_size(proc):
+    return sum(remote == 3306 and state == "01" for _, remote, state in tcp_sockets(proc))
+
+
 def memory(proc, key):
     line = next(s for s in (proc / "status").read_text().splitlines() if s.startswith(key + ":"))
     return int(line.split()[1]) / 1024
 
 
-async def wave(n, proc, port, write=False):
+async def wave(n, proc, port, database, write=False):
     players = [Player(i) for i in range(n)]
     before = fd_count(proc)
-    print(f"\n### {n} session{'s' if n != 1 else ''}" + (" with SQLite updates" if write else "") + "\n")
+    pool_before = pool_size(proc) if database else 0
+    print(f"\n### {n} session{'s' if n != 1 else ''}" + (" with profile updates" if write else "") + "\n")
     table_header()
     try:
         await authenticate(players)
         active = fd_count(proc)
-        check(active >= before + n, f"only {active - before} extra emulator descriptors")
+        pool = pool_size(proc) if database else 0
+        if database:
+            check(1 <= pool <= 8, "unexpected MySQL pool size")
+        check(active - pool >= before - pool_before + n, "missing player descriptors")
         rss = memory(proc, "VmRSS")
         # In the write scenario hold the same sessions through ten spaced rounds.
         for request_id in range(2, 12 if write else 5):
@@ -236,15 +276,60 @@ async def wave(n, proc, port, write=False):
         for p in players:
             if p.writer:
                 p.writer.close()
+    # The MySQL pool grows on demand and keeps connections for later waves.
     async with asyncio.timeout(3):
-        while fd_count(proc) > before:
+        while True:
+            pool_after = pool_size(proc) if database else 0
+            if fd_count(proc) - pool_after <= before - pool_before:
+                break
             await asyncio.sleep(.01)
     print(f"\nVerified session count {n}. Emulator RSS after login {rss:.1f} MiB. "
           f"Open descriptors before / active / after: {before} / {active} / {fd_count(proc)}.")
+    if database:
+        print(f"MySQL connections before / active / after: {pool_before} / {pool} / {pool_after}.")
     check(admin(port) == "HTTP 200", "admin unavailable after wave")
 
 
-async def exercise(server, work, port):
+def mysql_sql(database, sql):
+    result = subprocess.run(
+        ["mysql", "--no-defaults", "--protocol=TCP", "--host=127.0.0.1", "--port=3306",
+         "--user=gpcmbench", "--batch", "--skip-column-names", database],
+        input=sql, text=True, stdout=subprocess.PIPE, timeout=30, check=True,
+        env={**os.environ, "MYSQL_PWD": os.environ["GPCM_MYSQL_PASSWORD"]})
+    return result.stdout.splitlines()
+
+
+def seed(path, database):
+    players = map(Player, range(LIMIT + 1))
+    insert = "INSERT INTO player(id,name,password,email,rank_id) VALUES "
+    if database:
+        check(mysql_sql(database, "SELECT COUNT(*) FROM player") == ["0"], "expected fresh fixture")
+        # All fields come from deterministic synthetic accounts.
+        values = ",".join(f"({p.pid},'{p.nick}','{p.password}','{p.email}',0)" for p in players)
+        mysql_sql(database, insert + values)
+    else:
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.executemany(insert + "(?,?,?,?,0)",
+                             ((p.pid, p.nick, p.password, p.email) for p in players))
+
+
+def verify_players(path, database):
+    query = "SELECT id,name,password,email,country,rank_id FROM player ORDER BY id"
+    if database:
+        check(not path.exists(), "unexpected SQLite fallback")
+        rows = [line.split("\t") for line in mysql_sql(database, query)]
+    else:
+        with closing(sqlite3.connect(path)) as conn:
+            rows = [list(map(str, row)) for row in conn.execute(query)]
+            check(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite failed")
+    check(len(rows) == LIMIT + 1, "unexpected player count")
+    for i, row in enumerate(rows):
+        p = Player(i)
+        country = "CH" if i < 1024 else "xx"
+        check(row == [p.pid, p.nick, p.password, p.email, country, "0"], f"bad stored row {i}")
+
+
+async def exercise(server, work, port, database):
     proc = Path(f"/proc/{server.pid}")
     async with asyncio.timeout(10):
         while True:
@@ -257,38 +342,38 @@ async def exercise(server, work, port):
             await asyncio.sleep(.05)
 
     # Only open a wave against a listening socket owned by the child we started.
-    sockets = set()
-    for entry in (proc / "fd").iterdir():
-        with suppress(FileNotFoundError):  # A completed admin socket may be closing.
-            sockets.add(os.readlink(entry))
-    rows = (line.split() for line in (proc / "net/tcp").read_text().splitlines()[1:])
-    check(any(row[3] == "0A" and int(row[1].split(":")[1], 16) == LOGIN[1]
-              and f"socket:[{row[9]}]" in sockets for row in rows), "wrong login listener")
+    check(any(state == "0A" and local == LOGIN[1] for local, _, state in tcp_sockets(proc)),
+          "wrong login listener")
 
     db = work / "players.sqlite3"
-    with closing(sqlite3.connect(db)) as conn, conn:
-        conn.executemany("INSERT INTO player(id,name,password,email,rank_id) VALUES (?,?,?,?,0)",
-                         ((p.pid, p.nick, p.password, p.email)
-                          for p in map(Player, range(LIMIT + 1))))
+    seed(db, database)
     print(f"Idle emulator RSS {memory(proc, 'VmRSS'):.1f} MiB. "
           "Login timings exclude the handshake. All timings include client scheduling.")
     for n in (1, 1024, 2048, LIMIT):
-        await wave(n, proc, port)
-    await wave(1024, proc, port, write=True)
-    with closing(sqlite3.connect(db)) as conn:
-        updated = conn.execute("SELECT id FROM player WHERE country='CH' ORDER BY id").fetchall()
-        check(updated == [(2900001 + i,) for i in range(1024)], "incorrect persisted updates")
-        check(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite failed")
-    print(f"\nVerified 1024 persisted changes and SQLite integrity. "
+        await wave(n, proc, port, database)
+    await wave(1024, proc, port, database, write=True)
+    verify_players(db, database)
+    print(f"\nVerified 1024 persisted changes and all {LIMIT + 1} player rows. "
           f"Peak emulator RSS {memory(proc, 'VmHWM'):.1f} MiB.")
 
 
 def main():
-    executable = Path(sys.argv[1]).resolve(strict=True)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("emulator", type=Path)
+    parser.add_argument("--mysql", action="store_true", help="use a fresh local CI fixture")
+    args = parser.parse_args()
+    executable = args.emulator.resolve(strict=True)
+    database = None
+    options = []
+    if args.mysql:
+        database = os.environ["GPCM_MYSQL_DB"]
+        check(database.startswith("gpcmbench") and database.isalnum(), "expected disposable test schema")
+        options = ["-playerdb-host=127.0.0.1", "-playerdb-port=3306", "-playerdb-username=gpcmbench",
+                   f"-playerdb-password={os.environ['GPCM_MYSQL_PASSWORD']}", f"-playerdb-database={database}"]
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft < 8192:
         resource.setrlimit(resource.RLIMIT_NOFILE, (8192, hard))
-    print(f"Linux loopback, Python {sys.version.split()[0]}, SQLite player database. "
+    print(f"Linux loopback, Python {sys.version.split()[0]}, {'MySQL' if database else 'SQLite'} player database. "
           f"File descriptor soft limit {soft} (test {resource.getrlimit(resource.RLIMIT_NOFILE)[0]}).\n")
     with tempfile.TemporaryDirectory(prefix="gpcm-") as temp:
         work = Path(temp)
@@ -297,10 +382,10 @@ def main():
             port = probe.getsockname()[1]
         log = work / "emulator.log"
         with log.open("wb") as output:
-            server = subprocess.Popen([executable, f"-admin-port={port}"], cwd=work,
+            server = subprocess.Popen([executable, f"-admin-port={port}", *options], cwd=work,
                                       stdout=output, stderr=subprocess.STDOUT)
         try:
-            asyncio.run(exercise(server, work, port))
+            asyncio.run(exercise(server, work, port, database))
             check(server.poll() is None, "server exited during load")
             server.terminate()
             check(server.wait(timeout=10) == 0, "unclean shutdown")

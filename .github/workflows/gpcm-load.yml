@@ -6,12 +6,13 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   gpcm:
-    name: Linux x64 · v.2.2.0 · SQLite
+    name: Linux x64 · SQLite and MySQL
     runs-on: ubuntu-24.04
-    timeout-minutes: 6
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v7
         with:
@@ -30,10 +31,71 @@ jobs:
       - name: Run existing integration checks
         run: python3 tests/integration_test.py "$RUNNER_TEMP/gamespy/emulator"
 
-      - name: Exercise concurrent GameSpy logins
+      - name: Prepare the runner's local MySQL service and BF2Stats schema
+        working-directory: ${{ runner.temp }}
+        env:
+          MYSQL_PWD: root
         run: |
-          set -eo pipefail
-          for trial in 1 2 3; do
-            echo "## Trial $trial" | tee -a "$GITHUB_STEP_SUMMARY"
-            python3 -u tests/gpcm_load_test.py "$RUNNER_TEMP/gamespy/emulator" | tee -a "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          sudo systemctl start mysql.service
+          mysql --protocol=socket -uroot -e "SELECT VERSION(), @@innodb_flush_log_at_trx_commit, @@log_bin, @@sync_binlog;"
+          ref=cc876a91d05e76dfda871ddbb7d18c61d61a121d
+          curl -fsSL --retry 2 --max-time 45 -o schema.sql \
+            "https://raw.githubusercontent.com/kr4uzi/bf2stats/$ref/Web%20Files/ASP/system/sql/schema.sql"
+          echo "934eeb0e77ab367624cc70695a6a35832919137337203cb1bad3035b2897b718  schema.sql" | sha256sum --check
+
+          # Use just the player tables, their indexes and triggers in each new schema.
+          sed -n '/^CREATE TABLE `rank` (/,/^) ENGINE=/p
+                  /^CREATE TABLE `player` (/,/^) ENGINE=/p
+                  /^CREATE INDEX .* ON player(/p
+                  /^CREATE TABLE `player_rank_history` (/,/^) ENGINE=/p' schema.sql > fixture.sql
+          echo 'delimiter $$' >> fixture.sql
+          sed -n '/^CREATE TRIGGER `player_joined` /,/^delimiter ;/p' schema.sql >> fixture.sql
+          echo "INSERT INTO \`rank\` VALUES (0, 'Private');" >> fixture.sql
+
+          password="$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          echo "GPCM_MYSQL_PASSWORD=$password" >> "$GITHUB_ENV"
+          mysql --protocol=socket -uroot -e "CREATE USER 'gpcmbench'@'127.0.0.1' IDENTIFIED BY '$password';"
+          for db in gpcmbench1 gpcmbench2 gpcmbench3 gpcmbenchpr; do
+            mysql --protocol=socket -uroot -e "CREATE DATABASE $db;"
+            mysql --protocol=socket -uroot "$db" < fixture.sql
+            mysql --protocol=socket -uroot -e "GRANT SELECT, INSERT, UPDATE ON $db.player TO 'gpcmbench'@'127.0.0.1';"
           done
+
+      - name: Compare the release on both backends
+        run: |
+          set -euo pipefail
+          for trial in 1 2 3; do
+            backends=(SQLite MySQL)
+            if (( trial % 2 == 0 )); then backends=(MySQL SQLite); fi
+            for backend in "${backends[@]}"; do
+              echo "## Trial $trial · $backend · v.2.2.0" | tee -a "$GITHUB_STEP_SUMMARY"
+              options=()
+              if [[ $backend == MySQL ]]; then options=(--mysql); fi
+              GPCM_MYSQL_DB="gpcmbench$trial" python3 -u tests/gpcm_load_test.py \
+                "$RUNNER_TEMP/gamespy/emulator" "${options[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            done
+          done
+
+      - name: Verify admin access with MySQL on PR 14 while the build is retained
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GPCM_MYSQL_DB: gpcmbenchpr
+        run: |
+          set -euo pipefail
+          run=51954014813
+          artifacts=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" \
+              --jq '.artifacts[] | select(.expired == false) | .name')
+          if ! grep -Fxq gamespy-emulator-linux-x64 <<< "$artifacts"; then
+            echo "PR 14 Linux artifact unavailable. Only the release comparison ran." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          dest="$RUNNER_TEMP/pr14"
+          gh run download "$run" --repo "$GITHUB_REPOSITORY" --name gamespy-emulator-linux-x64 --dir "$dest"
+          unset GH_TOKEN
+          tar -xzf "$dest/gamespy-emulator-linux-x64.tar.gz" -C "$dest" ./emulator
+          echo "35fc4508044088bc761cb636e1f2dc7bf783c4f68af9522f1a77612fe31881fa  $dest/emulator" | sha256sum --check
+          echo "## PR 14 · MySQL" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -u tests/gpcm_load_test.py "$dest/emulator" --mysql | tee -a "$dest/results.txt" "$GITHUB_STEP_SUMMARY"
+          grep -Fq "Admin at 4096 was HTTP 200" "$dest/results.txt"
