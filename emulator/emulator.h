@@ -22,6 +22,7 @@ namespace gamespy
 	{
 		boost::asio::io_context& m_Context;
 		Sessions m_Sessions;
+		Sessions m_AdminSessions;
 		std::unique_ptr<GameDB> m_GameDB;
 		std::unique_ptr<PlayerDB> m_PlayerDB;
 		std::unique_ptr<MasterServer> m_MasterServer;

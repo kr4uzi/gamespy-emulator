@@ -14,6 +14,10 @@ GameSpy Server Emulator
 Usage:
 Use the -help flag to see all available options
 
+The admin HTTP server has 16 dedicated connection slots. Login, search, server browsing,
+statistics and the optional BF2 HTTP server share 4,096 separate TCP session slots.
+Both limits include connections waiting for a request. Excess connections are closed.
+
 Other resources:
 - BF2 Statistics 4.0.0 (PHP8 support and official ranked server files - see my bf2stats repo)
 - BF2 CD Key Changer: https://github.com/art567/bf2keyman
