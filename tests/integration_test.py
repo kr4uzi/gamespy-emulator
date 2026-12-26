@@ -1,4 +1,5 @@
 """Exercise startup, HTTP validation, UDP parsing and shutdown on loopback."""
+from contextlib import ExitStack
 import http.client
 import json
 import os
@@ -15,6 +16,14 @@ executable = str(Path(sys.argv[1]).resolve())
 def check(condition, message):
     if not condition:
         raise AssertionError(message)
+
+def expect_full(address):
+    # The TCP handshake can complete before the server checks the session limit.
+    with socket.create_connection(address, timeout=5) as extra:
+        try:
+            check(extra.recv(1) == b"", f"excess session admitted on {address}")
+        except ConnectionResetError:
+            pass
 
 with tempfile.TemporaryDirectory(prefix="gamespy-test-") as directory:
     work = Path(directory)
@@ -87,11 +96,34 @@ with tempfile.TemporaryDirectory(prefix="gamespy-test-") as directory:
             response, _ = udp.recvfrom(128)
             check(response == b"\xfe\xfd\x09\0\0\0\0", "valid availability request after malformed UDP")
 
-        # Leave TCP operations pending while shutting down, including an incomplete HTTP request.
+        login = ("127.0.0.1", 29900)
+        admin = ("::1", admin_port)
+        # Linux CI can exercise the real limit without changing the host's descriptor settings.
+        if sys.platform == "linux" and os.sysconf("SC_OPEN_MAX") >= 4200:
+            with ExitStack() as sessions:
+                for _ in range(4096):
+                    player = sessions.enter_context(socket.create_connection(login, timeout=5))
+                    check(player.recv(1) == b"\\", "expected a login challenge for every slot")
+                expect_full(login)
+                check(request("/api/games")[0] == 200, "admin unavailable at the player limit")
+
+        # Keep admin requests pending through shutdown and verify the reverse isolation too.
+        for _ in range(16):
+            clients.append(socket.create_connection(admin, timeout=5))
+            clients[-1].sendall(b"GET / HTTP/1.1\r\n")
+        expect_full(admin)
+        with socket.create_connection(login, timeout=5) as player:
+            check(player.recv(1) == b"\\", "login unavailable at the admin limit")
+        with clients.pop() as last:
+            last.sendall(b"Host: localhost\r\n\r\n")
+            with http.client.HTTPResponse(last) as response:
+                response.begin()
+                check(response.status == 200, "sixteenth admin connection must be admitted")
+                response.read()
+        check(request("/api/games")[0] == 200, "admin slot was not released")
+
         for port in (29900, 29901, 28910, 29920):
             clients.append(socket.create_connection(("127.0.0.1", port), timeout=5))
-        clients.append(socket.create_connection(("::1", admin_port), timeout=5))
-        clients[-1].sendall(b"GET / HTTP/1.1\r\n")
         if os.name != "nt":
             process.send_signal(signal.SIGTERM)
             output, _ = process.communicate(timeout=10)

@@ -12,6 +12,7 @@
 #include "bf2.h"
 #include "utils.h"
 #include "http.h"
+#include <cstddef>
 #include <print>
 #include <iostream>
 #include <fstream>
@@ -20,6 +21,8 @@
 using namespace gamespy;
 
 namespace {
+	constexpr std::size_t admin_session_limit = 16;
+
 	std::uint16_t parse_port(std::string_view text)
 	{
 		const auto port = utils::parse_uint32(text);
@@ -30,7 +33,8 @@ namespace {
 }
 
 Emulator::Emulator(boost::asio::io_context& context)
-	: m_Context(context), m_Sessions(context.get_executor())
+	: m_Context(context), m_Sessions(context.get_executor()),
+	  m_AdminSessions(context.get_executor(), admin_session_limit)
 {
 
 }
@@ -117,12 +121,14 @@ task<void> Emulator::Launch(int argc, char* argv[])
 void Emulator::Stop()
 {
 	m_Sessions.Stop();
+	m_AdminSessions.Stop();
 }
 
 task<void> Emulator::Shutdown()
 {
-	m_Sessions.Stop();
+	Stop();
 	co_await m_Sessions.Wait();
+	co_await m_AdminSessions.Wait();
 	if (m_GameDB) co_await m_GameDB->Disconnect();
 	if (m_PlayerDB) co_await m_PlayerDB->Disconnect();
 }
@@ -233,7 +239,7 @@ task<void> Emulator::InitAdminServer(int argc, char* argv[])
 		}
 	}
 
-	m_AdminServer = std::make_unique<AdminServer>(m_Context, *m_GameDB, *m_PlayerDB, username, password, port, m_Sessions);
+	m_AdminServer = std::make_unique<AdminServer>(m_Context, *m_GameDB, *m_PlayerDB, username, password, port, m_AdminSessions);
 	co_return;
 }
 
