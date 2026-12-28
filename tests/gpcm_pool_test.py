@@ -116,10 +116,10 @@ def collect(channel, index, phase, count, number, first, last, done):
                 duration=1000 * (done - first), login=1000 * (end - sent))
 
 
-def seed(server, database, players):
+def seed(server, database, players, probes=3 * ROUNDS + 2):
     if database:
         check(mysql_sql(database, "SELECT COUNT(*) FROM player") == ["0"], "nonempty fixture")
-        accounts = players + [probe_account(i) for i in range(3 * ROUNDS + 2)]
+        accounts = players + [probe_account(i) for i in range(probes)]
         values = ",".join(f"({p.pid},'{p.nick}','{p.password}','{p.email}',0)" for p in accounts)
         mysql_sql(database, "INSERT INTO player(id,name,password,email,rank_id) VALUES " + values)
     else:
@@ -136,7 +136,7 @@ def verify(database, countries):
           "stored player rows differ from expected values")
 
 
-async def write_burst(players, number, country, clients, results, extra=False):
+async def write_burst(players, number, country, clients, results, extra=False, monitor=None):
     count = len(players)
     early, late = clients
     index = len(results)
@@ -147,6 +147,8 @@ async def write_burst(players, number, country, clients, results, extra=False):
 
     # Exactly one small write per connected client. Start reading after all are queued.
     first = now()
+    if monitor:
+        monitor.start(first, number)
     early.send(first + (.005 if extra else .050))
     for p, message in zip(players, messages):
         p.writer.write(message)
@@ -156,6 +158,8 @@ async def write_burst(players, number, country, clients, results, extra=False):
     async with asyncio.timeout(60):
         replies = await asyncio.gather(*(p.reader.readuntil(END) for p in players))
     done = now()
+    if monitor:
+        monitor.finish(number)
     phase = "start5" if extra else "start"
     results.append(collect(early, index, phase, count, number, first, last, done))
     if count == PLAYERS:
@@ -167,10 +171,11 @@ async def write_burst(players, number, country, clients, results, extra=False):
               "incorrect updated profile")
 
 
-async def trial(server, work, port, database, size, clients, full_first, audits):
+async def trial(server, work, port, database, size, clients, full_first, audits, monitor=None):
     proc = Path(f"/proc/{server.pid}")
     players = [Player(i) for i in range(PLAYERS)]
-    countries = seed(server, database, players)
+    countries = (seed(server, database, players, 1 + 2 * monitor.rounds) if monitor
+                 else seed(server, database, players))
     async with asyncio.timeout(15):
         while True:
             check(server.poll() is None, "emulator failed to start")
@@ -191,6 +196,9 @@ async def trial(server, work, port, database, size, clients, full_first, audits)
         print(f"Verified {len(players)} authenticated players and {actual} MySQL connections.")
         check(actual == size, "pool did not reach the configured size")
         blocks = [PLAYERS, SMALL] if full_first else [SMALL, PLAYERS]
+        if monitor:
+            blocks = [PLAYERS]
+            monitor.setup(port, proc)
         if not database:
             blocks.append(SMALL)  # An additional +5 ms probe while still sending.
         for block, count in enumerate(blocks):
@@ -200,17 +208,18 @@ async def trial(server, work, port, database, size, clients, full_first, audits)
                 start = now()
                 clients[0].send(start)
                 results.append(collect(clients[0], index, "idle", 0, count, start, start, start))
-            for number in range(1, ROUNDS + 1):
+            rounds = monitor.rounds if monitor else ROUNDS
+            for number in range(1, rounds + 1):
                 country = "ch" if number % 2 else "de"
                 check(country.upper() not in countries[:count], "no-op write")
-                await write_burst(players[:count], number, country, clients, results, block == 2)
+                await write_burst(players[:count], number, country, clients, results, block == 2, monitor)
                 countries[:count] = [country.upper()] * count
                 if database:
                     verify(database, countries)
                 else:
                     await audit_memory()
                     audits.append(f"GPCM_AUDIT {len(countries)} {countries[0]} {countries[SMALL]}")
-            print(f"Completed {ROUNDS} bursts of {count} changes.")
+            print(f"Completed {rounds} bursts of {count} changes.")
         check(not (work / "players.sqlite3").exists(), "unexpected SQLite fallback")
         check(not (work / ":memory:").exists(), "unexpected SQLite file")
         check(pool_size(proc) == size, "pool size changed during the test")
@@ -223,7 +232,7 @@ async def trial(server, work, port, database, size, clients, full_first, audits)
     return results
 
 
-def run_trial(executable, database, size, limit, clients, full_first):
+def run_trial(executable, database, size, limit, clients, full_first, monitor=None):
     with tempfile.TemporaryDirectory(prefix="gpcm-pool-") as tmp:
         work = Path(tmp)
         with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as sock:
@@ -231,6 +240,8 @@ def run_trial(executable, database, size, limit, clients, full_first):
             port = sock.getsockname()[1]
         command = [executable, f"-admin-port={port}"]
         env = os.environ.copy()
+        if monitor:
+            env["GPCM_IO_THREADS"] = str(monitor.threads)
         if database:
             command.extend(["-playerdb-host=127.0.0.1", "-playerdb-port=3306",
                             "-playerdb-username=gpcmbench",
@@ -246,7 +257,7 @@ def run_trial(executable, database, size, limit, clients, full_first):
             server = subprocess.Popen(command, env=env, stdin=None if database else subprocess.PIPE,
                                       cwd=work, stdout=stdout, stderr=stderr)
         try:
-            results = asyncio.run(trial(server, work, port, database, size, clients, full_first, audits))
+            results = asyncio.run(trial(server, work, port, database, size, clients, full_first, audits, monitor))
             check(server.poll() is None, "unexpected exit")
             server.terminate()
             check(server.wait(timeout=10) == 0, "unclean emulator shutdown")
@@ -260,11 +271,17 @@ def run_trial(executable, database, size, limit, clients, full_first):
 
         timings = {}
         diagnostics = err.read_text().splitlines()
+        if monitor:
+            loops = [line.split() for line in diagnostics if line.startswith("GPCM_LOOP ")]
+            check(sorted(row[1] for row in loops) == ["directory", "players"] and
+                  len({row[2] for row in loops}) == monitor.threads, "incorrect loop placement")
+            print(f"Verified placement on {monitor.threads} application thread(s)")
         if database:
             stats, = [line for line in diagnostics if line.startswith("GPCM_WRITES ")]
             actual, peak, active, completed = map(int, stats.split()[1:])
             check(actual == limit and active == 0 and (not limit or peak == limit), stats)
-            check(completed == ROUNDS * (SMALL + PLAYERS), "missing writes")
+            expected = monitor.rounds * PLAYERS if monitor else ROUNDS * (SMALL + PLAYERS)
+            check(completed == expected, "missing writes")
             print(stats)
         else:
             check("GPCM_MEMORY main=anonymous journal=memory" in diagnostics, "not in memory")
