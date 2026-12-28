@@ -1,6 +1,5 @@
 #include "gamedb.h"
 #include "game.h"
-#include "playerdb.h"
 #include "admin.h"
 #include "sessions.h"
 #include "utils.h"
@@ -63,12 +62,11 @@ class AdminClient
 {
 	beast::tcp_stream m_Stream;
 	GameDB& m_GameDB;
-	PlayerDB& m_PlayerDB;
 	std::string m_Auth;
 
 public:
-	AdminClient(tcp::socket socket, GameDB& gameDB, PlayerDB &playerDB, std::string_view auth)
-		: m_Stream(std::move(socket)), m_GameDB(gameDB), m_PlayerDB(playerDB), m_Auth(auth)
+	AdminClient(tcp::socket socket, GameDB& gameDB, std::string_view auth)
+		: m_Stream(std::move(socket)), m_GameDB(gameDB), m_Auth(auth)
 	{
 
 	}
@@ -328,8 +326,8 @@ public:
 	}
 };
 
-AdminServer::AdminServer(boost::asio::io_context& context, GameDB& gameDB, PlayerDB& playerDB, const std::string& username, const std::string& password, boost::asio::ip::port_type port, Sessions& sessions)
-	: m_Acceptor(context, tcp::v6()), m_GameDB(gameDB), m_PlayerDB(playerDB), m_Sessions(sessions)
+AdminServer::AdminServer(boost::asio::io_context& context, GameDB& gameDB, const std::string& username, const std::string& password, boost::asio::ip::port_type port, Sessions& sessions)
+	: m_Acceptor(context, tcp::v6()), m_GameDB(gameDB), m_Sessions(sessions)
 {
 	m_Acceptor.set_option(tcp::acceptor::reuse_address(true));
 	if (username.empty() || password.empty()) {
@@ -367,7 +365,7 @@ boost::asio::awaitable<void> AdminServer::AcceptClients()
 boost::asio::awaitable<void> AdminServer::HandleIncoming(boost::asio::ip::tcp::socket socket)
 {
 	try {
-		auto client = AdminClient{ std::move(socket), m_GameDB, m_PlayerDB, m_Auth };
+		auto client = AdminClient{ std::move(socket), m_GameDB, m_Auth };
 		co_await client.Run();
 	}
 	catch (const std::exception& e) {

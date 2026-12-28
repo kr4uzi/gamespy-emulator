@@ -22,6 +22,8 @@ namespace gamespy
 	{
 		boost::asio::io_context& m_Context;
 		Sessions m_Sessions;
+		boost::asio::io_context& m_PlayerContext;
+		Sessions m_PlayerSessions;
 		std::unique_ptr<GameDB> m_GameDB;
 		std::unique_ptr<PlayerDB> m_PlayerDB;
 		std::unique_ptr<MasterServer> m_MasterServer;
@@ -34,7 +36,7 @@ namespace gamespy
 		std::unique_ptr<HttpServer> m_HttpServer;
 
 	public:
-		Emulator(boost::asio::io_context& context);
+		Emulator(boost::asio::io_context& directory, boost::asio::io_context& players);
 		~Emulator();
 
 		task<void> Launch(int argc, char* argv[]);
@@ -42,10 +44,15 @@ namespace gamespy
 		task<void> Shutdown();
 
 	private:
+		struct PlayerConfig;
+		task<void> InitPlayers(int argc, char* argv[], PlayerConfig config);
+		task<void> RunDirectory();
+		task<void> RunPlayers();
+		task<void> ShutdownPlayers();
 		task<void> InitGameDB(int argc, char* argv[]);
-		task<void> InitPlayerDB(int argc, char* argv[]);
+		task<void> InitPlayerDB(int argc, char* argv[], const PlayerConfig& config);
 		task<void> InitAdminServer(int argc, char* argv[]);
-		task<void> InitStatsServer(int argc, char* argv[]);
+		task<void> InitStatsServer(int argc, char* argv[], PlayerConfig& config);
 		task<void> InitHttpServer(int argc, char* argv[]);
 	};
 }

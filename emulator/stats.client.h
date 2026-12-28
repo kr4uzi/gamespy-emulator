@@ -1,17 +1,16 @@
 #pragma once
-#include "asio.h"
+#include "stats.h"
 #include <cstdint>
 #include <string>
 #include <span>
 #include <optional>
 
 namespace gamespy {
-	class GameDB;
 	class PlayerDB;
 
 	class StatsClient {
 		boost::asio::ip::tcp::socket m_Socket;
-		GameDB& m_GameDB;
+		const GameSecrets& m_Secrets;
 		PlayerDB& m_PlayerDB;
 		std::optional<boost::asio::ip::tcp::endpoint> m_SnapshotEndpoint;
 		std::string m_ReadBuffer;
@@ -19,7 +18,7 @@ namespace gamespy {
 		std::int32_t m_SessionKey;
 
 	public:
-		StatsClient(boost::asio::ip::tcp::socket socket, GameDB& gameDB, PlayerDB& playerDB, const std::optional<boost::asio::ip::tcp::endpoint>& snapshotEndpoint);
+		StatsClient(boost::asio::ip::tcp::socket socket, const GameSecrets& secrets, PlayerDB& playerDB, const std::optional<boost::asio::ip::tcp::endpoint>& snapshotEndpoint);
 		~StatsClient();
 
 		boost::asio::awaitable<void> Process();

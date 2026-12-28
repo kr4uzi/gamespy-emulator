@@ -5,19 +5,31 @@
 #include <cstddef>
 #include <memory>
 #include <set>
+#include <semaphore>
 
 namespace gamespy {
 	// Used on the io_context thread. Keep every spawned session cancellable and
 	// wait for its coroutine to finish before releasing the shared databases.
 	class Sessions {
+		// The two registries share only this admission budget. Timers, sets and
+		// cancellation signals stay on the executor that owns the session.
+		using Budget = std::counting_semaphore<>;
+		struct Ticket {
+			std::shared_ptr<Budget> budget;
+			boost::asio::cancellation_signal signal;
+			~Ticket() { if (budget) budget->release(); }
+		};
+
 		struct State {
 			boost::asio::steady_timer drained;
-			std::set<std::shared_ptr<boost::asio::cancellation_signal>> active;
-			const std::size_t limit;
+			std::set<std::shared_ptr<Ticket>> active;
+			const std::shared_ptr<Budget> slots;
 			bool stopped = false;
 
 			State(boost::asio::any_io_executor executor, std::size_t maxActive)
-				: drained(executor, boost::asio::steady_timer::time_point::max()), limit(maxActive) {}
+				: drained(executor, boost::asio::steady_timer::time_point::max()), slots(std::make_shared<Budget>(maxActive)) {}
+			State(boost::asio::any_io_executor executor, std::shared_ptr<Budget> budget)
+				: drained(executor, boost::asio::steady_timer::time_point::max()), slots(std::move(budget)) {}
 		};
 		std::shared_ptr<State> m_State;
 
@@ -34,13 +46,15 @@ namespace gamespy {
 		void Spawn(task<void> session)
 		{
 			auto state = m_State;
-			if (state->stopped || state->active.size() >= state->limit) return;
-			auto signal = std::make_shared<boost::asio::cancellation_signal>();
-			state->active.insert(signal);
+			if (state->stopped) return;
+			auto ticket = std::make_shared<Ticket>();
+			if (!state->slots->try_acquire()) return;
+			ticket->budget = state->slots;
+			state->active.insert(ticket);
 			try {
 				boost::asio::co_spawn(state->drained.get_executor(), Run(state, std::move(session)),
-					boost::asio::bind_cancellation_slot(signal->slot(), [state, signal](std::exception_ptr error) {
-						state->active.erase(signal);
+					boost::asio::bind_cancellation_slot(ticket->signal.slot(), [state, ticket](std::exception_ptr error) {
+						state->active.erase(ticket);
 						if (state->active.empty()) state->drained.cancel();
 						if (error) {
 							try { std::rethrow_exception(error); }
@@ -54,11 +68,14 @@ namespace gamespy {
 					}));
 			}
 			catch (...) {
-				state->active.erase(signal);
+				state->active.erase(ticket);
 				if (state->active.empty()) state->drained.cancel();
 				throw;
 			}
 		}
+
+		Sessions(boost::asio::any_io_executor executor, const Sessions& peer)
+			: m_State(std::make_shared<State>(executor, peer.m_State->slots)) {}
 
 		void Stop()
 		{
@@ -66,8 +83,8 @@ namespace gamespy {
 			m_State->stopped = true;
 			// Emitting may complete a session; retain signals during the iteration.
 			const auto pending = m_State->active;
-			for (const auto& signal : pending)
-				signal->emit(boost::asio::cancellation_type::all);
+			for (const auto& ticket : pending)
+				ticket->signal.emit(boost::asio::cancellation_type::all);
 		}
 
 		task<void> Wait()

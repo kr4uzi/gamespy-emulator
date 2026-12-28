@@ -5,8 +5,8 @@
 #include <utility>
 using namespace gamespy;
 
-LoginServer::LoginServer(boost::asio::io_context& context, GameDB& gameDB, PlayerDB& playerDB, Sessions& sessions)
-	: m_Acceptor{ context, boost::asio::ip::tcp::endpoint{ boost::asio::ip::tcp::v4(), PORT } }, m_Sessions(sessions), m_GameDB{ gameDB }, m_PlayerDB{ playerDB }
+LoginServer::LoginServer(boost::asio::io_context& context, PlayerDB& playerDB, Sessions& sessions)
+	: m_Acceptor{ context, boost::asio::ip::tcp::endpoint{ boost::asio::ip::tcp::v4(), PORT } }, m_Sessions(sessions), m_PlayerDB{ playerDB }
 {
 	std::println("[login] starting up: {} TCP", PORT);
 	std::println("[login] (gpcm.gamespy.com)");

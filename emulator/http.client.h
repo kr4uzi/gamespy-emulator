@@ -8,16 +8,14 @@
 
 namespace gamespy
 {
-	class GameDB;
 	class PlayerDB;
 	class HttpClient
 	{
 		boost::beast::tcp_stream m_Stream;
-		GameDB& m_GameDB;
 		PlayerDB& m_PlayerDB;
 
 	public:
-		HttpClient(boost::asio::ip::tcp::socket socket, GameDB& gameDB, PlayerDB& playerDB);
+		HttpClient(boost::asio::ip::tcp::socket socket, PlayerDB& playerDB);
 		~HttpClient();
 
 		boost::asio::awaitable<void> Run();

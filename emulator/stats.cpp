@@ -7,8 +7,8 @@ using namespace gamespy;
 namespace net = boost::asio;
 using tcp = net::ip::tcp;
 
-StatsServer::StatsServer(net::io_context& context, GameDB& gameDB, PlayerDB& playerDB, std::optional<boost::asio::ip::tcp::endpoint> snapshotEndpoint, Sessions& sessions)
-	: m_Acceptor{ context, tcp::endpoint{ tcp::v4(), PORT } }, m_Sessions(sessions), m_SnapshotEndpoint{ std::move(snapshotEndpoint) }, m_GameDB{ gameDB }, m_PlayerDB{ playerDB }
+StatsServer::StatsServer(net::io_context& context, GameSecrets secrets, PlayerDB& playerDB, std::optional<boost::asio::ip::tcp::endpoint> snapshotEndpoint, Sessions& sessions)
+	: m_Acceptor{ context, tcp::endpoint{ tcp::v4(), PORT } }, m_Sessions(sessions), m_SnapshotEndpoint{ std::move(snapshotEndpoint) }, m_Secrets{ std::move(secrets) }, m_PlayerDB{ playerDB }
 {
 	std::println("[stats] starting up: {} TCP", PORT);
 	std::println("[stats] (*.gamestats.gamespy.com)");
@@ -42,7 +42,7 @@ boost::asio::awaitable<void> StatsServer::HandleIncoming(tcp::socket socket)
 	auto remote = socket.remote_endpoint(ec);
 	auto addr = ec ? std::string{ "<unknown>" } : remote.address().to_string();
 	try {
-		StatsClient client(std::move(socket), m_GameDB, m_PlayerDB, m_SnapshotEndpoint);
+		StatsClient client(std::move(socket), m_Secrets, m_PlayerDB, m_SnapshotEndpoint);
 		co_await client.Process();
 	}
 	catch (const std::exception& e) {

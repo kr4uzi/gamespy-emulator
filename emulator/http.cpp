@@ -2,12 +2,11 @@
 #include "sessions.h"
 #include "http.client.h"
 #include <print>
-#include "gamedb.h"
 
 using namespace gamespy;
 
-HttpServer::HttpServer(boost::asio::io_context& context, GameDB& gameDB, PlayerDB& playerDB, Sessions& sessions)
-	: m_Acceptor{ context, boost::asio::ip::tcp::endpoint{ boost::asio::ip::tcp::v4(), 80 } }, m_GameDB{ gameDB }, m_PlayerDB{ playerDB }, m_Sessions{ sessions }
+HttpServer::HttpServer(boost::asio::io_context& context, PlayerDB& playerDB, Sessions& sessions)
+	: m_Acceptor{ context, boost::asio::ip::tcp::endpoint{ boost::asio::ip::tcp::v4(), 80 } }, m_PlayerDB{ playerDB }, m_Sessions{ sessions }
 {
 	std::println("[http] starting up (battlefield 2 unlocker)");
 }
@@ -32,7 +31,7 @@ boost::asio::awaitable<void> HttpServer::AcceptClients()
 boost::asio::awaitable<void> HttpServer::HandleIncoming(boost::asio::ip::tcp::socket socket)
 {
 	try {
-		auto client = HttpClient{ std::move(socket), m_GameDB, m_PlayerDB };
+		auto client = HttpClient{ std::move(socket), m_PlayerDB };
 		co_await client.Run();
 	}
 	catch (const std::exception& e) {

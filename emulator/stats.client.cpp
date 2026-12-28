@@ -1,8 +1,6 @@
 #include "stats.client.h"
 #include "utils.h"
 #include "playerdb.h"
-#include "gamedb.h"
-#include "game.h"
 #include <print>
 #include <ctime>
 #include <sstream>
@@ -50,8 +48,8 @@ namespace {
 
 }
 
-StatsClient::StatsClient(boost::asio::ip::tcp::socket socket, GameDB& gameDB, PlayerDB& playerDB, const std::optional<boost::asio::ip::tcp::endpoint>& snapshotEndpoint)
-	: m_Socket(std::move(socket)), m_GameDB(gameDB), m_PlayerDB(playerDB), m_SnapshotEndpoint(snapshotEndpoint), m_SessionKey(0)
+StatsClient::StatsClient(boost::asio::ip::tcp::socket socket, const GameSecrets& secrets, PlayerDB& playerDB, const std::optional<boost::asio::ip::tcp::endpoint>& snapshotEndpoint)
+	: m_Socket(std::move(socket)), m_Secrets(secrets), m_PlayerDB(playerDB), m_SnapshotEndpoint(snapshotEndpoint), m_SessionKey(0)
 {
 
 }
@@ -180,14 +178,14 @@ boost::asio::awaitable<bool> StatsClient::Authenticate()
 	}
 
 	// "\auth\\gamename\%s\response\%s\port\%d\id\1"
-	if (!co_await m_GameDB.HasGame(*gamename)) {
+	const auto key = m_Secrets.find(*gamename);
+	if (key == m_Secrets.end()) {
 		std::println("[stats] unknown game {}", *gamename);
 		co_await SendPacket(R"(\error\\err\0\fatal\\errmsg\Unknown Game!\id\1)");
 		co_return false;
 	}
 
-	const auto& game = co_await m_GameDB.GetGame(*gamename);
-	const auto challenge = std::format("{}{}", g_crc32(m_ServerChallenge), game->secretKey());
+	const auto challenge = std::format("{}{}", g_crc32(m_ServerChallenge), key->second);
 	const auto challengeHash = utils::md5(challenge);
 	if (auto response = utils::value_for_key(contents, "\\response\\"); !response || *response != challengeHash) {
 		std::println("[stats] received invalid response");

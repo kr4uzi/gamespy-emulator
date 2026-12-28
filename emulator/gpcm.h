@@ -3,7 +3,6 @@
 
 namespace gamespy {
 	class Sessions;
-	class GameDB;
 	class PlayerDB;
 
 	// gpcm = gamespy conneciton manager
@@ -13,11 +12,10 @@ namespace gamespy {
 		static constexpr std::uint16_t PORT = 29900; // gpcm.gamespy.com
 		boost::asio::ip::tcp::acceptor m_Acceptor;
 		Sessions& m_Sessions;
-		GameDB& m_GameDB;
 		PlayerDB& m_PlayerDB;
 
 	public:
-		LoginServer(boost::asio::io_context& context, GameDB& gameDB, PlayerDB& playerDB, Sessions& sessions);
+		LoginServer(boost::asio::io_context& context, PlayerDB& playerDB, Sessions& sessions);
 		~LoginServer();
 
 		boost::asio::awaitable<void> AcceptClients();

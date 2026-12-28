@@ -283,10 +283,10 @@ task<void> stats_authentication(tcp::socket socket)
 
 task<void> test_stats(net::io_context& context)
 {
-	TestGames games;
+	const GameSecrets secrets{ { "sessiontest", "secret" } };
 	PlayerDBSQLite players(":memory:");
 	auto [serverSocket, clientSocket] = socket_pair(context);
-	co_await (run_session<StatsClient>(std::move(serverSocket), games, players, std::nullopt) && stats_authentication(std::move(clientSocket)));
+	co_await (run_session<StatsClient>(std::move(serverSocket), secrets, players, std::nullopt) && stats_authentication(std::move(clientSocket)));
 }
 
 task<void> waiting_session(bool& started, bool& finished)
@@ -303,14 +303,21 @@ task<void> test_session_shutdown(net::io_context& context)
 	bool started = false, finished = false;
 	sessions.Spawn(waiting_session(started, finished));
 	while (!started) co_await net::post(net::use_awaitable);
+	Sessions peer(context.get_executor(), sessions);
 	bool excessStarted = false, excessFinished = false;
-	sessions.Spawn(waiting_session(excessStarted, excessFinished));
+	peer.Spawn(waiting_session(excessStarted, excessFinished));
 	co_await net::post(net::use_awaitable);
 	sessions.Stop();
 	sessions.Stop();
 	co_await sessions.Wait();
 	require(finished, "shutdown returned before the session was destroyed");
-	require(!excessStarted, "active-session limit was exceeded");
+	require(!excessStarted, "shared active-session limit was exceeded");
+	peer.Spawn(waiting_session(excessStarted, excessFinished));
+	co_await net::post(net::use_awaitable);
+	require(excessStarted, "completed session did not return its shared slot");
+	peer.Stop();
+	co_await peer.Wait();
+	require(excessFinished, "peer session did not drain");
 	started = false;
 	sessions.Spawn(waiting_session(started, finished));
 	co_await net::post(net::use_awaitable);

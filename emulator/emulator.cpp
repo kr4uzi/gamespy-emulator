@@ -13,11 +13,15 @@
 #include "utils.h"
 #include "http.h"
 #include <print>
+#include <thread>
+#include <cstdio>
 #include <iostream>
 #include <fstream>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 
 using namespace gamespy;
+namespace net = boost::asio;
+using namespace net::experimental::awaitable_operators;
 
 namespace {
 	std::uint16_t parse_port(std::string_view text)
@@ -29,8 +33,14 @@ namespace {
 	}
 }
 
-Emulator::Emulator(boost::asio::io_context& context)
-	: m_Context(context), m_Sessions(context.get_executor())
+struct Emulator::PlayerConfig {
+	GameSecrets secrets;
+	std::optional<boost::mysql::connect_params> fallback;
+};
+
+Emulator::Emulator(net::io_context& directory, net::io_context& players)
+	: m_Context(directory), m_Sessions(directory.get_executor()),
+	  m_PlayerContext(players), m_PlayerSessions(players.get_executor(), m_Sessions)
 {
 
 }
@@ -74,57 +84,90 @@ task<void> Emulator::Launch(int argc, char* argv[])
 	}
 
 	co_await InitGameDB(argc, argv);
-	co_await InitPlayerDB(argc, argv);
-	co_await InitAdminServer(argc, argv);
-	co_await InitStatsServer(argc, argv);
-	co_await InitHttpServer(argc, argv);
 
+	// Copy the only startup data used by both groups before accepting clients.
+	PlayerConfig config;
+	auto games = co_await m_GameDB->GetGames();
+	for (const auto& game : games) {
+		config.secrets.emplace(game->name(), game->secretKey());
+		if (auto bf2 = std::dynamic_pointer_cast<BF2>(game))
+			config.fallback = bf2->GetConnectionParams();
+	}
+	co_await net::co_spawn(m_PlayerContext, InitPlayers(argc, argv, std::move(config)), net::use_awaitable);
+	co_await InitAdminServer(argc, argv);
 	m_MasterServer = std::make_unique<MasterServer>(m_Context, *m_GameDB);
-	m_LoginServer = std::make_unique<LoginServer>(m_Context, *m_GameDB, *m_PlayerDB, m_Sessions);
-	m_SearchServer = std::make_unique<SearchServer>(m_Context, *m_PlayerDB, m_Sessions);
 	m_BrowserServer = std::make_unique<BrowserServer>(m_Context, *m_GameDB, m_Sessions);
-	// cd-key server doesn't need db support as we accept all keys
 	m_CDKeyServer = std::make_unique<CDKeyServer>(m_Context);
 
-	using namespace boost::asio::experimental::awaitable_operators;
-	auto wrap = [](std::string_view name, task<void> coro) -> task<void>
+	// Await both groups, including cancellation of the sibling on listener failure.
+	co_await (RunDirectory() && net::co_spawn(m_PlayerContext, RunPlayers(), net::use_awaitable));
+}
+
+task<void> Emulator::InitPlayers(int argc, char* argv[], PlayerConfig config)
+{
+	co_await InitPlayerDB(argc, argv, config);
+	co_await InitStatsServer(argc, argv, config);
+	co_await InitHttpServer(argc, argv);
+	m_LoginServer = std::make_unique<LoginServer>(m_PlayerContext, *m_PlayerDB, m_PlayerSessions);
+	m_SearchServer = std::make_unique<SearchServer>(m_PlayerContext, *m_PlayerDB, m_PlayerSessions);
+}
+
+namespace {
+	task<void> wrap(std::string_view name, task<void> coro)
 	{
 		try {
 			co_await std::move(coro);
 		}
-		catch (const std::exception& e)
-		{
+		catch (const std::exception& e) {
 			std::println(std::cerr, "[{}][fatal] {}", name, e.what());
 			throw;
 		}
-	};
+	}
 
-	auto noop = []() -> task<void> { co_return; };
+	task<void> noop() { co_return; }
+}
 
+task<void> Emulator::RunDirectory()
+{
+	std::println(stderr, "GPCM_LOOP directory {}", std::hash<std::thread::id>{}(std::this_thread::get_id()));
 	co_await (
 		wrap("master", m_MasterServer->Run())
-		&& wrap("login", m_LoginServer->AcceptClients())
-		&& wrap("search", m_SearchServer->AcceptClients())
 		&& wrap("browser", m_BrowserServer->AcceptClients())
 		&& wrap("cd-key", m_CDKeyServer->AcceptConnections())
-		&& wrap("stats", m_StatsServer->AcceptClients())
 		&& wrap("admin", m_AdminServer ? m_AdminServer->AcceptClients() : noop())
+	);
+}
+
+task<void> Emulator::RunPlayers()
+{
+	std::println(stderr, "GPCM_LOOP players {}", std::hash<std::thread::id>{}(std::this_thread::get_id()));
+	co_await (
+		wrap("login", m_LoginServer->AcceptClients())
+		&& wrap("search", m_SearchServer->AcceptClients())
+		&& wrap("stats", m_StatsServer->AcceptClients())
 		&& wrap("http", m_HttpServer ? m_HttpServer->AcceptClients() : noop())
 	);
-
 }
 
 void Emulator::Stop()
 {
 	m_Sessions.Stop();
+	net::post(m_PlayerContext, [this] { m_PlayerSessions.Stop(); });
+}
+
+task<void> Emulator::ShutdownPlayers()
+{
+	m_PlayerSessions.Stop();
+	co_await m_PlayerSessions.Wait();
+	if (m_PlayerDB) co_await m_PlayerDB->Disconnect();
 }
 
 task<void> Emulator::Shutdown()
 {
 	m_Sessions.Stop();
+	co_await net::co_spawn(m_PlayerContext, ShutdownPlayers(), net::use_awaitable);
 	co_await m_Sessions.Wait();
 	if (m_GameDB) co_await m_GameDB->Disconnect();
-	if (m_PlayerDB) co_await m_PlayerDB->Disconnect();
 }
 
 task<void> Emulator::InitGameDB(int argc, char* argv[])
@@ -155,7 +198,7 @@ task<void> Emulator::InitGameDB(int argc, char* argv[])
 	co_await m_GameDB->Connect();
 }
 
-task<void> Emulator::InitPlayerDB(int argc, char* argv[])
+task<void> Emulator::InitPlayerDB(int argc, char* argv[], const PlayerConfig& config)
 {
 	auto params = boost::mysql::connect_params{};
 	std::string host;
@@ -187,20 +230,13 @@ task<void> Emulator::InitPlayerDB(int argc, char* argv[])
 		else
 			params.server_address.emplace_host_and_port(host);
 
-		auto mysqlDB = std::make_unique<gamespy::PlayerDBMySQL>(m_Context, std::move(params));
+		auto mysqlDB = std::make_unique<gamespy::PlayerDBMySQL>(m_PlayerContext, std::move(params));
 		m_PlayerDB = std::move(mysqlDB);
 	}
 
-	if (!m_PlayerDB && m_GameDB && co_await m_GameDB->HasGame("battlefield2")) {
-		auto game = std::dynamic_pointer_cast<BF2>(co_await m_GameDB->GetGame("battlefield2"));
-		if (game) {
-			auto params = game->GetConnectionParams();
-			if (params) {
-				std::println("[emulator] using bf2 mysql params for playerdb");
-				auto mysqlDB = std::make_unique<gamespy::PlayerDBMySQL>(m_Context, *params);
-				m_PlayerDB = std::move(mysqlDB);
-			}
-		}
+	if (!m_PlayerDB && config.fallback) {
+		std::println("[emulator] using bf2 mysql params for playerdb");
+		m_PlayerDB = std::make_unique<PlayerDBMySQL>(m_PlayerContext, *config.fallback);
 	}
 
 	if (!m_PlayerDB) {
@@ -233,11 +269,11 @@ task<void> Emulator::InitAdminServer(int argc, char* argv[])
 		}
 	}
 
-	m_AdminServer = std::make_unique<AdminServer>(m_Context, *m_GameDB, *m_PlayerDB, username, password, port, m_Sessions);
+	m_AdminServer = std::make_unique<AdminServer>(m_Context, *m_GameDB, username, password, port, m_Sessions);
 	co_return;
 }
 
-task<void> Emulator::InitStatsServer(int argc, char* argv[])
+task<void> Emulator::InitStatsServer(int argc, char* argv[], PlayerConfig& config)
 {
 	std::string host;
 	std::optional<std::uint16_t> port;
@@ -257,7 +293,7 @@ task<void> Emulator::InitStatsServer(int argc, char* argv[])
 	if (!host.empty() && port)
 		snapshotEndpoint = boost::asio::ip::tcp::endpoint(boost::asio::ip::make_address(host), *port);
 
-	m_StatsServer = std::make_unique<StatsServer>(m_Context, *m_GameDB, *m_PlayerDB, snapshotEndpoint, m_Sessions);
+	m_StatsServer = std::make_unique<StatsServer>(m_PlayerContext, std::move(config.secrets), *m_PlayerDB, snapshotEndpoint, m_PlayerSessions);
 	co_return;
 }
 
@@ -266,7 +302,7 @@ task<void> Emulator::InitHttpServer(int argc, char* argv[])
 	for (int i = 1; i < argc; i++) {
 		auto arg = std::string_view{ argv[i] };
 		if (arg == "-http-enabled" || arg == "-http-enabled=true") {
-			m_HttpServer = std::make_unique<HttpServer>(m_Context, *m_GameDB, *m_PlayerDB, m_Sessions);
+			m_HttpServer = std::make_unique<HttpServer>(m_PlayerContext, *m_PlayerDB, m_PlayerSessions);
 			std::println("[http] enabled");
 			break;
 		}

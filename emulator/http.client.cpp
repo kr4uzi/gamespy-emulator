@@ -207,8 +207,8 @@ boost::asio::awaitable<std::string> HttpClient::HandleBF2Web(const boost::urls::
 	co_return "";
 }
 
-HttpClient::HttpClient(boost::asio::ip::tcp::socket nSocket, GameDB& gameDB, PlayerDB& playerDB)
-	: m_Stream{ std::move(nSocket) }, m_GameDB{ gameDB }, m_PlayerDB{ playerDB }
+HttpClient::HttpClient(boost::asio::ip::tcp::socket nSocket, PlayerDB& playerDB)
+	: m_Stream{ std::move(nSocket) }, m_PlayerDB{ playerDB }
 {
 
 }
